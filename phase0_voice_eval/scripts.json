@@ -1,0 +1,69 @@
+{
+  "pass_bar": {
+    "max_cer_te": 0.25,
+    "max_cer_hi": 0.25,
+    "max_cer_en": 0.15,
+    "slot_fields_min_ok": 0.8,
+    "need_partial_before_final": true,
+    "max_ttfp_ms": 1500
+  },
+  "speakers": {
+    "en-IN": { "model": "bulbul:v4-flash", "speaker": "aparna_en_edtech" },
+    "hi-IN": { "model": "bulbul:v4-flash", "speaker": "aparna_hi_customer" },
+    "te-IN": { "model": "bulbul:v3", "speaker": "ishita" }
+  },
+  "clips": [
+    {
+      "id": "te_name",
+      "language": "te-IN",
+      "text": "నమస్కారం, నా పేరు లక్ష్మీ నారాయణ.",
+      "expect": { "name_tokens": ["లక్ష్మీ", "నారాయణ"] }
+    },
+    {
+      "id": "te_time",
+      "language": "te-IN",
+      "text": "రేపు సాయంత్రం నాలుగు ముప్పైకి అపాయింట్‌మెంట్ కావాలి.",
+      "expect": { "time_hints": ["4", "30", "నాలుగు", "ముప్పై"] }
+    },
+    {
+      "id": "te_email",
+      "language": "te-IN",
+      "text": "నా ఈమెయిల్ lakshmi.n@gmail.com",
+      "expect": { "email": "lakshmi.n@gmail.com" }
+    },
+    {
+      "id": "te_codemix_book",
+      "language": "te-IN",
+      "text": "నాకు cleaning మరియు filling కావాలి, రేపు morning ten thirty కి.",
+      "expect": { "time_hints": ["10", "30", "ten", "thirty"], "service_hints": ["cleaning", "filling"] }
+    },
+    {
+      "id": "te_confirm_yes",
+      "language": "te-IN",
+      "text": "అవును, ఆ స్లాట్ బుక్ చేయండి.",
+      "expect": { "yes_hints": ["అవును", "బుక్"] }
+    },
+    {
+      "id": "hi_name",
+      "language": "hi-IN",
+      "text": "नमस्ते, मेरा नाम राजेश शर्मा है।",
+      "expect": { "name_tokens": ["राजेश", "शर्मा"] }
+    },
+    {
+      "id": "hi_time_email",
+      "language": "hi-IN",
+      "text": "कल शाम चार बजकर तीस मिनट पर अपॉइंटमेंट चाहिए। मेरा ईमेल rajesh.sharma@gmail.com है।",
+      "expect": { "email": "rajesh.sharma@gmail.com", "time_hints": ["4", "30", "चार", "तीस"] }
+    },
+    {
+      "id": "en_book",
+      "language": "en-IN",
+      "text": "My name is Priya Reddy. Book me tomorrow at four thirty. Email priya.reddy@gmail.com",
+      "expect": {
+        "email": "priya.reddy@gmail.com",
+        "time_hints": ["4", "30", "four", "thirty"],
+        "name_tokens": ["Priya", "Reddy"]
+      }
+    }
+  ]
+}

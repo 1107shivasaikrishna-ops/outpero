@@ -1,0 +1,865 @@
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agent.llm_client import AGENT_TOOLS, detect_language, get_llm_client_and_model
+from app.agent.prompts import (
+    build_system_prompt,
+    greeting_text,
+    handover_text,
+    readback_text,
+)
+from app.core.config import get_settings
+from app.db.models import Appointment, Call, CallStatus, Lead, LeadStage, Service
+from app.services.booking_service import (
+    SlotConflictError,
+    book_appointment_idempotent,
+    find_available_slots,
+)
+from app.services.business_config import (
+    format_hours_summary,
+    get_business_tz,
+    load_active_services,
+    services_ground_truth_text,
+)
+from app.services.calendar_service import CalendarError
+from app.services.crm_service import (
+    append_transcript_turn,
+    create_follow_up,
+    estimate_call_cost_inr,
+    get_or_create_lead_by_phone,
+    transition_lead_stage,
+)
+
+logger = logging.getLogger(__name__)
+
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+HUMAN_RE = re.compile(
+    r"\b(human|agent|person|representative|manager|staff|operator|real person)\b"
+    r"|మనిషి|ఏజెంట్|వ్యక్తి|మాట్లాడాలి"
+    r"|इंसान|एजेंट|मैनेजर|बात करनी",
+    re.IGNORECASE,
+)
+YES_RE = re.compile(
+    r"\b(yes|yeah|yep|yup|sure|confirm|confirmed|book it|go ahead|ok book|avunu|haan|han|ji)\b"
+    r"|అవును|సరే|బుక్ చేయండి|నిర్ధారించు"
+    r"|हाँ|हां|जी|बिल्कुल|कन्फर्म|बुक करो|बुक कर दो",
+    re.IGNORECASE,
+)
+NO_RE = re.compile(
+    r"\b(no|nope|cancel|change|wrong|nahi|ledu|vaddu|different time)\b"
+    r"|కాదు|లేదు|వద్దు|మార్చు"
+    r"|नहीं|ना|गलत|बदल",
+    re.IGNORECASE,
+)
+PRICE_RE = re.compile(
+    r"\b(price|cost|fee|fees|charge|charges|rate|how much|kitna|entha)\b|ధర|ఎంత|ఫీజు|कीमत|कितना|फीस",
+    re.IGNORECASE,
+)
+IDENTITY_QUESTION_RE = re.compile(
+    r"\b(did i (?:tell|say|give)(?: you)? my name|how (?:do|did) you know my name|who am i|what is my name|what's my name)\b"
+    r"|నా పేరు.*చెప్పానా|मेरा नाम.*बताया",
+    re.IGNORECASE,
+)
+HOURS_RE = re.compile(
+    r"\b(hours|timing|timings|open|opening|close|closing|schedule|working days|weekend)\b"
+    r"|సమయం|ఎప్పుడు తెరిచి|समय|कब खुलता",
+    re.IGNORECASE,
+)
+SERVICES_RE = re.compile(
+    r"\b(what services|which services|services do you|what do you offer|help with)\b"
+    r"|ఏ సేవలు|कौन सी सेवा",
+    re.IGNORECASE,
+)
+CANCEL_RE = re.compile(
+    r"\b(cancel|reschedule|postpone|change appointment|change my booking)\b"
+    r"|రద్దు|మార్చాలి|रद्द|बदलना",
+    re.IGNORECASE,
+)
+GREETING_ONLY_RE = re.compile(
+    r"^(hi|hello|hey|hii|good morning|good afternoon|good evening|namaste|namaskaram|నమస్కారం|नमस्ते)[!.\s]*$",
+    re.IGNORECASE,
+)
+GREETING_WORDS = {"hi", "hello", "hey", "hii", "namaste", "namaskaram", "ok", "okay", "yes", "no", "test"}
+DATE_ISO_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+NAME_RE = re.compile(
+    r"(?:my name is|i am|i'm|this is|call me|నా పేరు|मेरा नाम)\s+([A-Za-z\u0900-\u097F\u0C00-\u0C7F]+(?:\s+[A-Za-z\u0900-\u097F\u0C00-\u0C7F]+){0,2})",
+    re.IGNORECASE,
+)
+NAME_STOPWORDS = {
+    "and", "need", "want", "looking", "for", "my", "email", "booking", "book",
+    "to", "here", "calling", "from", "the", "a", "an", "i",
+    "నాకు", "నా", "కావాలి", "ఈమెయిల్", "मुझे", "मेरा", "चाहिए", "ईमेल",
+}
+SLOT_CHOICE_RE = re.compile(r"\b([1-3]|first|second|third|one|two|three)\b", re.IGNORECASE)
+
+WORD_TO_IDX = {"first": 1, "one": 1, "1": 1, "second": 2, "two": 2, "2": 2, "third": 3, "three": 3, "3": 3}
+
+
+@dataclass
+class AgentSession:
+    session_id: str
+    call_id: uuid.UUID
+    lead_id: uuid.UUID
+    phone_e164: str
+    language: str = "en-IN"
+    state: str = "collect_info"  # collect_info | offer_slots | await_readback_yes | booked | handed_over
+    name: str | None = None
+    stored_profile_name: str | None = None
+    caller_provided_name: str | None = None
+    caller_confirmed_name: str | None = None
+    identity_status: str = "unverified"  # unverified | awaiting_confirm | confirmed | denied
+    profile_denied: bool = False
+    just_gave_name: bool = False
+    email: str | None = None
+    requirement: str | None = None
+    service_id: uuid.UUID | None = None
+    preferred_date: date | None = None
+    offered_slots: list[tuple[datetime, datetime, str]] = field(default_factory=list)
+    selected_slot: tuple[datetime, datetime, str] | None = None
+    readback_confirmed: bool = False
+    booking_succeeded: bool = False
+    stuck_count: int = 0
+    handover_triggered: bool = False
+    appointment_id: uuid.UUID | None = None
+    booking_attempt_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    history: list[dict[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class AgentTurnResult:
+    reply: str
+    language: str
+    state: str
+    stuck_count: int
+    handover_triggered: bool
+    offered_slots: list[tuple[datetime, datetime, str]]
+    appointment: Appointment | None
+    lead_stage: LeadStage
+    latency_ms: int
+
+
+class AgentEngine:
+    """
+    Shared conversation engine used identically by Phase 3 (text chat)
+    and Phase 4 (Pipecat + Plivo phone calls).
+    Enforces readback confirmation, grounded prices/slots, and 2-strike handover in code.
+    """
+
+    def __init__(self) -> None:
+        self._sessions: dict[str, AgentSession] = {}
+
+    def get_session(self, session_id: str) -> AgentSession | None:
+        return self._sessions.get(session_id)
+
+    async def start_session(
+        self,
+        db: AsyncSession,
+        *,
+        phone: str,
+        language: str | None = None,
+        provider: str = "chat",
+        provider_call_uuid: str | None = None,
+        to_phone: str | None = None,
+        direction: str = "inbound",
+    ) -> tuple[AgentSession, str, Lead]:
+        settings = get_settings()
+        lead, is_new = await get_or_create_lead_by_phone(
+            db,
+            phone,
+            source="chat_test" if provider == "chat" else "inbound_call",
+            preferred_language=language or "en-IN",
+        )
+        if is_new or lead.stage in (
+            LeadStage.new,
+            LeadStage.booked,
+            LeadStage.completed,
+            LeadStage.won,
+            LeadStage.lost,
+        ):
+            await transition_lead_stage(
+                db,
+                lead,
+                LeadStage.contacted,
+                changed_by_type="agent",
+                reason="New inbound/chat session started",
+            )
+
+        call = Call(
+            lead_id=lead.id,
+            provider=provider,
+            provider_call_uuid=provider_call_uuid,
+            direction=direction,
+            from_phone=lead.phone_e164 if direction == "inbound" else (to_phone or settings.plivo_from_number or "+918000000000"),
+            to_phone=(to_phone or settings.plivo_from_number or "+918000000000") if direction == "inbound" else lead.phone_e164,
+            status=CallStatus.in_progress,
+            language_detected=language or lead.preferred_language,
+        )
+        db.add(call)
+        await db.flush()
+
+        # Record upfront disclosure consent marker when greeting announces AI & transcription
+        if settings.disclosure_recording_enabled:
+            lead.consent_recorded = True
+            lead.consent_at = datetime.now(UTC)
+
+        chosen_lang = language or lead.preferred_language or "en-IN"
+        stored_name = (
+            lead.name.strip()
+            if (not is_new and lead.name and lead.name.strip().lower() not in GREETING_WORDS)
+            else None
+        )
+        session_id = uuid.uuid4().hex
+        session = AgentSession(
+            session_id=session_id,
+            call_id=call.id,
+            lead_id=lead.id,
+            phone_e164=lead.phone_e164,
+            language=chosen_lang,
+            name=None,  # Never pre-populate verified caller name from phone match alone
+            stored_profile_name=stored_name,
+            identity_status="awaiting_confirm" if stored_name else "unverified",
+            email=None,
+        )
+        greeting = greeting_text(
+            settings.business_name,
+            language=chosen_lang,
+            stored_profile_name=stored_name,
+            disclosure_enabled=settings.disclosure_recording_enabled,
+        )
+        session.history.append({"role": "assistant", "content": greeting})
+        await append_transcript_turn(db, call.id, "agent", greeting, language=chosen_lang, latency_ms=0)
+        await db.commit()
+        await db.refresh(lead)
+        self._sessions[session_id] = session
+        return session, greeting, lead
+
+    async def handle_message(self, db: AsyncSession, session_id: str, user_text: str) -> AgentTurnResult:
+        t0 = time.perf_counter()
+        session = self._sessions.get(session_id)
+        if not session:
+            raise KeyError("Session not found or expired")
+
+        settings = get_settings()
+        lead = (await db.execute(select(Lead).where(Lead.id == session.lead_id))).scalar_one()
+        call = (await db.execute(select(Call).where(Call.id == session.call_id))).scalar_one()
+        services = await load_active_services(db)
+
+        text = user_text.strip()
+        session.language = detect_language(text, session.language)
+        lead.preferred_language = session.language
+        call.language_detected = session.language
+        session.history.append({"role": "user", "content": text})
+        await append_transcript_turn(db, call.id, "caller", text, language=session.language)
+
+        appointment_obj: Appointment | None = None
+        reply: str = ""
+
+        # 1. Always honor immediate human handover request
+        if HUMAN_RE.search(text):
+            reply = await self._trigger_handover(db, session, lead, call, reason="requested")
+        elif session.state == "handed_over":
+            reply = handover_text(session.language, reason="requested")
+        else:
+            # Handle identity questions honestly before field extraction so questions
+            # like "Did I tell my name is Shiva?" are never misparsed as giving a name.
+            if IDENTITY_QUESTION_RE.search(text):
+                reply = self._answer_identity_question(session)
+            else:
+                # Extract deterministic fields first (works with or without LLM!)
+                self._extract_fields(text, session, services, settings.business_timezone)
+
+                # Handle identity confirmation for existing CRM profile
+                if session.identity_status == "awaiting_confirm" and not session.caller_provided_name:
+                    reply = await self._handle_identity_confirmation(db, session, lead, call, services, text)
+                # Handle confirmation state strictly in code
+                elif session.state == "await_readback_yes":
+                    if YES_RE.search(text) and not NO_RE.search(text):
+                        session.readback_confirmed = True
+                        reply, appointment_obj = await self._execute_booking(db, session, lead, call)
+                    elif NO_RE.search(text):
+                        session.readback_confirmed = False
+                        session.selected_slot = None
+                        session.state = "offer_slots" if session.offered_slots else "collect_info"
+                        reply = self._localized_retry_after_no(session)
+                    else:
+                        reply = await self._handle_stuck_or_repeat_readback(db, session, lead, call)
+                elif PRICE_RE.search(text):
+                    reply = self._grounded_price_reply(services, session.language)
+                elif HOURS_RE.search(text):
+                    reply = self._grounded_hours_reply(session)
+                elif SERVICES_RE.search(text):
+                    reply = self._grounded_services_reply(services, session)
+                elif CANCEL_RE.search(text):
+                    reply = self._cancel_or_reschedule_reply(session.language)
+                elif GREETING_ONLY_RE.match(text):
+                    reply = self._greeting_follow_up(session)
+                else:
+                    # Try LLM tool-assisted turn when configured, else deterministic state machine
+                    llm_reply = await self._try_llm_turn(db, session, lead, call, services, text)
+                    if llm_reply is not None:
+                        reply, appointment_obj = llm_reply
+                    else:
+                        reply, appointment_obj = await self._deterministic_turn(
+                            db, session, lead, call, services, text
+                        )
+
+        # Persist only caller-provided/confirmed details; never overwrite an existing lead's
+        # stored identity if the caller denied being the stored profile (e.g. family/shared phone).
+        if not session.profile_denied:
+            if session.caller_confirmed_name:
+                lead.name = session.caller_confirmed_name
+            elif session.caller_provided_name and not lead.name:
+                lead.name = session.caller_provided_name
+        if session.email:
+            lead.email = session.email
+        if session.requirement:
+            lead.requirement = session.requirement
+        if (
+            session.name
+            and session.requirement
+            and not session.booking_succeeded
+            and lead.stage in (LeadStage.new, LeadStage.contacted)
+        ):
+            await transition_lead_stage(
+                db, lead, LeadStage.qualified, changed_by_type="agent", call_id=call.id,
+                reason="Caller name and requirement collected",
+            )
+
+        call.stuck_count = session.stuck_count
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        session.history.append({"role": "assistant", "content": reply})
+        await append_transcript_turn(
+            db, call.id, "agent", reply, language=session.language, latency_ms=latency_ms
+        )
+        call.summary = self._build_summary(session, lead)
+        await db.commit()
+        await db.refresh(lead)
+
+        return AgentTurnResult(
+            reply=reply,
+            language=session.language,
+            state=session.state,
+            stuck_count=session.stuck_count,
+            handover_triggered=session.handover_triggered,
+            offered_slots=session.offered_slots,
+            appointment=appointment_obj,
+            lead_stage=lead.stage,
+            latency_ms=latency_ms,
+        )
+
+    async def end_session(self, db: AsyncSession, session_id: str, duration_seconds: int | None = None) -> Call | None:
+        session = self._sessions.pop(session_id, None)
+        if not session:
+            return None
+        call = (await db.execute(select(Call).where(Call.id == session.call_id))).scalar_one_or_none()
+        if not call:
+            return None
+        if call.status == CallStatus.in_progress:
+            call.status = CallStatus.transferred if session.handover_triggered else CallStatus.completed
+        call.ended_at = datetime.now(UTC)
+        if duration_seconds is not None:
+            call.duration_seconds = duration_seconds
+        else:
+            started_utc = call.started_at if call.started_at.tzinfo else call.started_at.replace(tzinfo=UTC)
+            call.duration_seconds = max(1, int((call.ended_at - started_utc).total_seconds()))
+        call.estimated_cost_inr = estimate_call_cost_inr(call.duration_seconds)
+        if not call.outcome:
+            if session.appointment_id:
+                call.outcome = "booked"
+            elif session.handover_triggered:
+                call.outcome = "handover"
+            else:
+                call.outcome = "completed"
+        await db.commit()
+        await db.refresh(call)
+        return call
+
+    def _extract_fields(self, text: str, session: AgentSession, services: list[Service], tz_name: str) -> None:
+        if m := EMAIL_RE.search(text):
+            session.email = m.group(0).lower()
+        if m := NAME_RE.search(text):
+            raw_tokens = m.group(1).strip(" .,।").split()
+            kept: list[str] = []
+            for tok in raw_tokens:
+                if tok.lower() in NAME_STOPWORDS:
+                    break
+                kept.append(tok)
+            candidate = " ".join(kept)
+            if candidate and len(candidate) >= 2 and candidate.lower() not in GREETING_WORDS:
+                normalized_name = candidate.title() if candidate.isascii() else candidate
+                session.caller_provided_name = normalized_name
+                session.caller_confirmed_name = normalized_name
+                session.name = normalized_name
+                session.identity_status = "confirmed"
+                session.just_gave_name = True
+        if m := DATE_ISO_RE.search(text):
+            try:
+                session.preferred_date = date.fromisoformat(m.group(1))
+            except ValueError:
+                pass
+        else:
+            low = text.lower()
+            today_local = datetime.now(UTC).astimezone(get_business_tz()).date()
+            if "tomorrow" in low or "రేపు" in text or "कल" in text:
+                session.preferred_date = today_local + timedelta(days=1)
+            elif "today" in low or "ఈరోజు" in text or "आज" in text:
+                session.preferred_date = today_local
+
+        # Match against configured services only
+        low = text.lower()
+        for svc in services:
+            if svc.code.lower() in low or svc.name.lower() in low or any(
+                tok in low for tok in svc.name.lower().split() if len(tok) > 4
+            ):
+                session.requirement = svc.name
+                session.service_id = svc.id
+                break
+
+        # Telugu / Hindi fallback keywords for generic consultation intent
+        if not session.requirement and (
+            any(k in low for k in ("book", "appointment", "consult", "visit", "slot", "cleaning", "filling"))
+            or any(k in text for k in ("అపాయింట్", "కన్సల్టేషన్", "బుక్", "अपॉइंटमेंट", "बुकिंग", "परामर्श"))
+        ):
+            session.requirement = services[0].name if services else "General Consultation"
+            session.service_id = services[0].id if services else None
+
+    def _answer_identity_question(self, session: AgentSession) -> str:
+        if session.caller_provided_name:
+            if session.language == "te-IN":
+                return f"అవును, ఈ సంభాషణలో మీరు మీ పేరు {session.caller_provided_name} అని చెప్పారు. {self._next_prompt_suffix(session)}"
+            if session.language == "hi-IN":
+                return f"जी हाँ, आपने इस बातचीत में अपना नाम {session.caller_provided_name} बताया है। {self._next_prompt_suffix(session)}"
+            return f"Yes, you told me your name is {session.caller_provided_name} in this conversation. {self._next_prompt_suffix(session)}"
+
+        session.identity_status = "denied"
+        session.profile_denied = True
+        session.stored_profile_name = None
+        session.name = None
+        if session.language == "te-IN":
+            return "లేదు, ఈ సంభాషణలో మీరు మీ పేరు చెప్పలేదు. అలా ఊహించినందుకు క్షమించండి. మిమ్మల్ని ఏమని పిలవాలి?"
+        if session.language == "hi-IN":
+            return "नहीं, आपने इस बातचीत में अपना नाम नहीं बताया है। मान लेने के लिए माफ़ी चाहती हूँ। मैं आपको किस नाम से बुलाऊँ?"
+        return "No, you haven't told me your name in this conversation. I apologize for assuming it. What should I call you?"
+
+    async def _handle_identity_confirmation(
+        self,
+        db: AsyncSession,
+        session: AgentSession,
+        lead: Lead,
+        call: Call,
+        services: list[Service],
+        text: str,
+    ) -> str:
+        if YES_RE.search(text) and not NO_RE.search(text):
+            session.caller_provided_name = session.stored_profile_name
+            session.caller_confirmed_name = session.stored_profile_name
+            session.name = session.stored_profile_name
+            session.identity_status = "confirmed"
+            session.stuck_count = 0
+            if session.language == "te-IN":
+                return f"ధన్యవాదాలు {session.name}! మీకు ఏ సేవ లేదా అపాయింట్‌మెంట్ కావాలి?"
+            if session.language == "hi-IN":
+                return f"धन्यवाद {session.name}! आपको कौन-सी सेवा या अपॉइंटमेंट चाहिए?"
+            return f"Thank you, {session.name}! What service or requirement can I help you book today?"
+
+        if NO_RE.search(text):
+            session.identity_status = "denied"
+            session.profile_denied = True
+            session.stored_profile_name = None
+            session.name = None
+            session.stuck_count = 0
+            if session.language == "te-IN":
+                return "పొరపాటుకు క్షమించండి! దయచేసి మీ పేరు చెప్పగలరా?"
+            if session.language == "hi-IN":
+                return "ग़लतफ़हमी के लिए माफ़ी चाहती हूँ! कृपया अपना नाम बताएं?"
+            return "I apologize for the mix-up! What should I call you?"
+
+        # If caller ignored identity prompt and answered with a question or service/email,
+        # keep stored_profile_name unverified and answer/progress naturally.
+        if HOURS_RE.search(text):
+            return self._grounded_hours_reply(session)
+        if SERVICES_RE.search(text):
+            return self._grounded_services_reply(services, session)
+        if PRICE_RE.search(text):
+            return self._grounded_price_reply(services, session.language)
+
+        session.stuck_count += 1
+        if session.stuck_count >= 2:
+            return await self._trigger_handover(db, session, lead, call, reason="stuck")
+        return f"I'm sorry, could you confirm whether you are {session.stored_profile_name}, or tell me your name?"
+
+    def _grounded_hours_reply(self, session: AgentSession) -> str:
+        hours = format_hours_summary()
+        return f"Our business hours are: {hours}. {self._next_prompt_suffix(session)}"
+
+    def _grounded_services_reply(self, services: list[Service], session: AgentSession) -> str:
+        names = ", ".join(s.name for s in services[:5]) if services else "General Consultation"
+        return f"We currently offer: {names}. {self._next_prompt_suffix(session)}"
+
+    def _cancel_or_reschedule_reply(self, language: str) -> str:
+        if language == "te-IN":
+            return "అపాయింట్‌మెంట్ రద్దు లేదా మార్పు కోసం నేను మిమ్మల్ని మా టీమ్‌కు కలుపుతాను లేదా కొత్త స్లాట్ బుక్ చేయగలను. ఏజెంట్‌తో మాట్లాడాలా?"
+        if language == "hi-IN":
+            return "अपॉइंटमेंट रद्द या बदलने के लिए मैं आपको हमारी टीम से जोड़ सकती हूँ या नया स्लॉट बुक कर सकती हूँ। क्या आप एजेंट से बात करना चाहेंगे?"
+        return "To cancel or reschedule an existing appointment, I can connect you to our team or help you book a new slot. Would you like me to transfer you to an agent?"
+
+    def _greeting_follow_up(self, session: AgentSession) -> str:
+        if session.identity_status == "awaiting_confirm" and session.stored_profile_name:
+            return f"Hello! I found an existing customer profile with the name {session.stored_profile_name}. Are you {session.stored_profile_name}?"
+        return f"Hello! {self._next_prompt_suffix(session)}"
+
+    def _next_prompt_suffix(self, session: AgentSession) -> str:
+        if not session.name:
+            return self._ask_missing_field(session, "name")
+        if not session.requirement:
+            return self._ask_missing_field(session, "requirement")
+        if not session.email:
+            return self._ask_missing_field(session, "email")
+        return "Would you like me to check available appointment slots?"
+
+    def _grounded_price_reply(self, services: list[Service], language: str) -> str:
+        priced = [s for s in services if s.price_inr is not None]
+        if priced:
+            items = ", ".join(f"{s.name}: ₹{float(s.price_inr):.0f}" for s in priced[:4])
+            if language == "te-IN":
+                return f"మా సేవల ధరలు: {items}. మీరు అపాయింట్‌మెంట్ బుక్ చేయాలనుకుంటున్నారా?"
+            if language == "hi-IN":
+                return f"हमारी सेवाओं की कीमत: {items}। क्या आप अपॉइंटमेंट बुक करना चाहेंगे?"
+            return f"Our listed prices are: {items}. Would you like to book a slot?"
+        if language == "te-IN":
+            return "ఖచ్చితమైన ధరను మా టీమ్ మీ అవసరాన్ని బట్టి నిర్ధారిస్తుంది — నేను ధర ఊహించి చెప్పను. నేను మీకు కన్సల్టేషన్ స్లాట్ బుక్ చేయమంటారా?"
+        if language == "hi-IN":
+            return "सटीक कीमत हमारी टीम आपकी ज़रूरत देखकर कन्फर्म करेगी — मैं अंदाज़ा नहीं लगा सकती। क्या मैं आपके लिए एक स्लॉट बुक कर दूँ?"
+        return "Our team will confirm the exact pricing based on your requirement — I can't quote unverified prices. Would you like to book a consultation slot?"
+
+    async def _deterministic_turn(
+        self,
+        db: AsyncSession,
+        session: AgentSession,
+        lead: Lead,
+        call: Call,
+        services: list[Service],
+        text: str,
+    ) -> tuple[str, Appointment | None]:
+        # If offering slots, look for slot selection
+        if session.state == "offer_slots" and session.offered_slots:
+            m = SLOT_CHOICE_RE.search(text)
+            if m:
+                idx = WORD_TO_IDX.get(m.group(1).lower())
+                if idx and 1 <= idx <= len(session.offered_slots):
+                    session.selected_slot = session.offered_slots[idx - 1]
+                    if not session.email:
+                        return self._ask_missing_field(session, "email"), None
+                    if not session.name:
+                        return self._ask_missing_field(session, "name"), None
+                    session.state = "await_readback_yes"
+                    session.stuck_count = 0
+                    return (
+                        readback_text(session.selected_slot[2], session.email, session.name, session.language),
+                        None,
+                    )
+            return await self._increment_stuck(db, session, lead, call), None
+
+        # Collect missing fields step by step
+        missing = []
+        if not session.name:
+            missing.append("name")
+        if not session.requirement:
+            missing.append("requirement")
+        if not session.email:
+            missing.append("email")
+
+        # Count stuck if user sent something that added no useful info
+        if missing and len(text.split()) <= 1 and not EMAIL_RE.search(text) and not session.preferred_date:
+            # Handle plain short answer when asking specifically for name (ignore greetings/questions)
+            clean_tok = text.strip(" .,!?")
+            if (
+                missing == ["name"] or (missing[0] == "name" and clean_tok.replace(" ", "").isalpha())
+            ) and clean_tok.lower() not in GREETING_WORDS and "?" not in text:
+                normalized_name = clean_tok.title() if clean_tok.isascii() else clean_tok
+                session.caller_provided_name = normalized_name
+                session.caller_confirmed_name = normalized_name
+                session.name = normalized_name
+                session.identity_status = "confirmed"
+                session.just_gave_name = True
+                missing.pop(0)
+            else:
+                return await self._increment_stuck(db, session, lead, call), None
+
+        if missing:
+            prefix = (
+                f"Nice to meet you, {session.name}! "
+                if (session.just_gave_name and session.name and session.language == "en-IN" and missing[0] == "requirement")
+                else ""
+            )
+            session.just_gave_name = False
+            return f"{prefix}{self._ask_missing_field(session, missing[0])}", None
+
+        # All fields collected -> fetch REAL calendar slots and offer 2-3
+        duration = None
+        if session.service_id:
+            svc = next((s for s in services if s.id == session.service_id), None)
+            if svc:
+                duration = svc.duration_minutes
+        try:
+            slots = await find_available_slots(
+                db, preferred_date=session.preferred_date, duration_minutes=duration, limit=3
+            )
+        except CalendarError as exc:
+            logger.warning("Calendar check failed during agent turn: %s", exc)
+            await create_follow_up(
+                db,
+                reason="calendar_failed",
+                lead_id=lead.id,
+                call_id=call.id,
+                notes=f"Live availability check failed: {exc}",
+            )
+            return self._calendar_unavailable_reply(session.language), None
+
+        if not slots:
+            return self._no_slots_reply(session.language), None
+
+        session.offered_slots = slots
+        session.state = "offer_slots"
+        session.stuck_count = 0
+        opts = "; ".join(f"{i+1}) {lbl}" for i, (_, _, lbl) in enumerate(slots))
+        if session.language == "te-IN":
+            return f"ధన్యవాదాలు {session.name}! ఈ స్లాట్లు ఖాళీగా ఉన్నాయి: {opts}. మీకు ఏది కావాలి? (1, 2, లేదా 3 చెప్పండి)", None
+        if session.language == "hi-IN":
+            return f"धन्यवाद {session.name}! ये स्लॉट खाली हैं: {opts}। आप कौन-सा चुनना चाहेंगे? (1, 2, या 3 बताएं)", None
+        return f"Thanks {session.name}! Here are the next available slots: {opts}. Which one works best for you (1, 2, or 3)?", None
+
+    async def _try_llm_turn(
+        self,
+        db: AsyncSession,
+        session: AgentSession,
+        lead: Lead,
+        call: Call,
+        services: list[Service],
+        text: str,
+    ) -> tuple[str, Appointment | None] | None:
+        client, model = get_llm_client_and_model()
+        if not client or not model:
+            return None
+        try:
+            sys_prompt = build_system_prompt(
+                services_text=services_ground_truth_text(services),
+                hours_text=format_hours_summary(),
+                language=session.language,
+            )
+            state_note = (
+                f"\nCURRENT SESSION STATE: state={session.state}, name={session.name}, "
+                f"email={session.email}, requirement={session.requirement}, "
+                f"offered_slots={[lbl for _, _, lbl in session.offered_slots]}, "
+                f"selected_slot={session.selected_slot[2] if session.selected_slot else None}, "
+                f"stuck_count={session.stuck_count}"
+            )
+            messages: list[dict] = [{"role": "system", "content": sys_prompt + state_note}]
+            messages.extend(session.history[-10:])
+
+            resp = await client.chat.completions.create(
+                model=model,
+                messages=messages,
+                tools=AGENT_TOOLS,
+                tool_choice="auto",
+                temperature=0.2,
+                max_tokens=220,
+            )
+            choice = resp.choices[0].message
+            appointment_obj: Appointment | None = None
+
+            if choice.tool_calls:
+                tool_messages = []
+                for tc in choice.tool_calls:
+                    args = json.loads(tc.function.arguments or "{}")
+                    if tc.function.name == "update_lead_info":
+                        if args.get("name"):
+                            session.name = str(args["name"]).strip()
+                        if args.get("email") and EMAIL_RE.search(str(args["email"])):
+                            session.email = str(args["email"]).strip().lower()
+                        if args.get("requirement"):
+                            session.requirement = str(args["requirement"]).strip()
+                        if args.get("preferred_language") in ("en-IN", "te-IN", "hi-IN"):
+                            session.language = args["preferred_language"]
+                        result_str = "Saved caller info."
+                    elif tc.function.name == "check_availability":
+                        pref = None
+                        if args.get("preferred_date"):
+                            try:
+                                pref = date.fromisoformat(args["preferred_date"])
+                            except ValueError:
+                                pref = None
+                        slots = await find_available_slots(db, preferred_date=pref, limit=3)
+                        session.offered_slots = slots
+                        session.state = "offer_slots" if slots else session.state
+                        result_str = json.dumps([{"index": i + 1, "label": lbl} for i, (_, _, lbl) in enumerate(slots)])
+                    elif tc.function.name == "request_readback":
+                        idx = int(args.get("slot_index", 1))
+                        if 1 <= idx <= len(session.offered_slots) and session.email and session.name:
+                            session.selected_slot = session.offered_slots[idx - 1]
+                            session.state = "await_readback_yes"
+                            result_str = readback_text(
+                                session.selected_slot[2], session.email, session.name, session.language
+                            )
+                            return result_str, None
+                        result_str = "Missing slot, name, or email before readback."
+                    elif tc.function.name == "confirm_booking":
+                        if session.state == "await_readback_yes" and session.readback_confirmed and args.get("caller_said_yes"):
+                            reply_txt, appointment_obj = await self._execute_booking(db, session, lead, call)
+                            return reply_txt, appointment_obj
+                        result_str = "BLOCKED: Caller has NOT confirmed readback yet. Perform readback and wait for yes."
+                    elif tc.function.name == "transfer_to_human":
+                        return await self._trigger_handover(db, session, lead, call, reason="requested"), None
+                    else:
+                        result_str = "Unknown tool."
+                    tool_messages.append({"role": "tool", "tool_call_id": tc.id, "content": result_str})
+
+                follow = await client.chat.completions.create(
+                    model=model,
+                    messages=messages + [choice.model_dump(exclude_none=True)] + tool_messages,
+                    temperature=0.2,
+                    max_tokens=180,
+                )
+                return (follow.choices[0].message.content or "").strip(), appointment_obj
+
+            if choice.content:
+                return choice.content.strip(), None
+        except Exception as exc:
+            logger.warning("LLM turn failed, falling back to deterministic engine: %s", exc)
+        return None
+
+    async def _execute_booking(
+        self, db: AsyncSession, session: AgentSession, lead: Lead, call: Call
+    ) -> tuple[str, Appointment | None]:
+        if not session.selected_slot or not session.email or not session.readback_confirmed:
+            return "I need to read back your date, time, and email and hear a 'yes' before booking.", None
+        start_utc, end_utc, label = session.selected_slot
+        try:
+            outcome = await book_appointment_idempotent(
+                db,
+                lead=lead,
+                starts_at=start_utc,
+                ends_at=end_utc,
+                attendee_email=session.email,
+                service_id=session.service_id,
+                call_id=call.id,
+                booking_attempt_id=session.booking_attempt_id,
+                confirmed_by_caller=True,
+                changed_by_type="agent",
+            )
+            session.state = "booked"
+            session.booking_succeeded = True
+            session.appointment_id = outcome.appointment.id
+            call.outcome = "booked" if outcome.calendar_ok else "booked_with_sync_error"
+            return outcome.user_message, outcome.appointment
+        except SlotConflictError:
+            session.state = "offer_slots"
+            session.selected_slot = None
+            session.readback_confirmed = False
+            session.offered_slots = await find_available_slots(db, preferred_date=session.preferred_date, limit=3)
+            return f"Sorry, {label} was just taken. Please pick another available slot.", None
+
+    async def _trigger_handover(
+        self, db: AsyncSession, session: AgentSession, lead: Lead, call: Call, *, reason: str
+    ) -> str:
+        settings = get_settings()
+        session.state = "handed_over"
+        session.handover_triggered = True
+        call.status = CallStatus.transferred
+        call.outcome = f"handover_{reason}"
+        call.transferred_to = settings.human_handover_phone
+        await create_follow_up(
+            db,
+            reason=f"handover_{reason}",
+            lead_id=lead.id,
+            call_id=call.id,
+            notes=f"Call handed over to {settings.human_handover_phone} (reason={reason}, stuck={session.stuck_count})",
+            due_in_minutes=15,
+        )
+        return handover_text(session.language, reason=reason)
+
+    async def _increment_stuck(
+        self, db: AsyncSession, session: AgentSession, lead: Lead, call: Call
+    ) -> str:
+        session.stuck_count += 1
+        if session.stuck_count >= 2:
+            return await self._trigger_handover(db, session, lead, call, reason="stuck")
+        if session.language == "te-IN":
+            return "క్షమించండి, నాకు సరిగ్గా అర్థం కాలేదు. దయచేసి మీ పేరు, సేవ మరియు ఈమెయిల్ మళ్లీ చెప్పగలరా?"
+        if session.language == "hi-IN":
+            return "माफ़ कीजिए, मैं ठीक से समझ नहीं पाई। कृपया अपना नाम, सेवा और ईमेल दोबारा बताएं।"
+        return "Sorry, I didn't catch that clearly. Could you repeat your name, requirement, and email?"
+
+    async def _handle_stuck_or_repeat_readback(
+        self, db: AsyncSession, session: AgentSession, lead: Lead, call: Call
+    ) -> str:
+        session.stuck_count += 1
+        if session.stuck_count >= 2:
+            return await self._trigger_handover(db, session, lead, call, reason="stuck")
+        assert session.selected_slot is not None and session.email and session.name
+        return readback_text(session.selected_slot[2], session.email, session.name, session.language)
+
+    def _ask_missing_field(self, session: AgentSession, field_name: str) -> str:
+        if session.language == "te-IN":
+            return {
+                "name": "దయచేసి మీ పూర్తి పేరు చెప్పగలరా?",
+                "requirement": "మీకు ఏ సేవ లేదా అపాయింట్‌మెంట్ కావాలి?",
+                "email": "నిర్ధారణ కోసం మీ ఈమెయిల్ చిరునామా చెప్పగలరా?",
+            }[field_name]
+        if session.language == "hi-IN":
+            return {
+                "name": "कृपया अपना पूरा नाम बताएं?",
+                "requirement": "आपको कौन-सी सेवा या अपॉइंटमेंट चाहिए?",
+                "email": "कन्फर्मेशन भेजने के लिए कृपया अपना ईमेल पता बताएं।",
+            }[field_name]
+        return {
+            "name": "May I have your full name, please?",
+            "requirement": "What service or requirement can I help you book today?",
+            "email": "What email address should I send the confirmation to?",
+        }[field_name]
+
+    def _localized_retry_after_no(self, session: AgentSession) -> str:
+        if session.language == "te-IN":
+            return "సరే, నేను బుక్ చేయలేదు. మీకు వేరే స్లాట్ లేదా వేరే ఈమెయిల్ కావాలంటే చెప్పండి."
+        if session.language == "hi-IN":
+            return "ठीक है, मैंने बुक नहीं किया। आप कोई दूसरा स्लॉट या ईमेल बताना चाहें तो बताएं।"
+        return "Okay, I did not book it. Would you like to pick a different slot or update your email?"
+
+    def _calendar_unavailable_reply(self, language: str) -> str:
+        if language == "te-IN":
+            return "ప్రస్తుతం లైవ్ క్యాలెండర్ అందుబాటులో లేదు. నేను మీ వివరాలు నమోదు చేశాను, మా టీమ్ త్వరలో కాల్ చేసి నిర్ధారిస్తుంది."
+        if language == "hi-IN":
+            return "अभी लाइव कैलेंडर उपलब्ध नहीं है। मैंने आपकी जानकारी सेव कर ली है, हमारी टीम जल्द ही कॉल करके कन्फर्म करेगी।"
+        return "I can't check our live calendar right now. I've logged your details and our team will call you shortly to confirm a slot."
+
+    def _no_slots_reply(self, language: str) -> str:
+        if language == "te-IN":
+            return "ఆ తేదీలో ఖాళీ స్లాట్లు లేవు. దయచేసి వేరే రోజు చెప్పగలరా?"
+        if language == "hi-IN":
+            return "उस तारीख को कोई स्लॉट खाली नहीं है। कृपया कोई और दिन बताएं?"
+        return "No slots are available for that date. Could you try another day?"
+
+    def _build_summary(self, session: AgentSession, lead: Lead) -> str:
+        parts = [
+            f"Lang={session.language}",
+            f"Name={session.name or lead.name or 'Unknown'}",
+            f"Req={session.requirement or 'Pending'}",
+            f"Email={session.email or 'Pending'}",
+            f"State={session.state}",
+        ]
+        if session.selected_slot:
+            parts.append(f"Slot={session.selected_slot[2]}")
+        return " | ".join(parts)
+
+
+agent_engine = AgentEngine()

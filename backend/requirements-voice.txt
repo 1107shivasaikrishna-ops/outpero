@@ -1,0 +1,2 @@
+# Optional heavy voice deps (install in Phase 4 / Docker voice image):
+pipecat-ai[sarvam]>=1.18

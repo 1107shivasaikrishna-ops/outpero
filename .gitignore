@@ -1,0 +1,14 @@
+.env
+.venv
+**/__pycache__/
+*.pyc
+phase0_voice_eval/.venv/
+phase0_voice_eval/clips/synth/
+phase0_voice_eval/last_report.json
+node_modules/
+dist/
+*.db
+*.sqlite3
+backend/.pytest_cache/
+dashboard/.vite/
+service-account*.json

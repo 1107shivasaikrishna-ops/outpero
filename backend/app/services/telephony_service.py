@@ -1,0 +1,120 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+from dataclasses import dataclass
+from typing import Protocol
+
+from app.core.config import Settings, get_settings
+
+logger = logging.getLogger(__name__)
+
+
+class TelephonyError(RuntimeError):
+    """Raised when initiating an outbound call via the telephony provider fails."""
+
+
+@dataclass
+class OutboundCallResult:
+    provider: str
+    provider_call_uuid: str
+    status: str
+
+
+class TelephonyProvider(Protocol):
+    async def initiate_outbound_call(
+        self,
+        *,
+        to_phone: str,
+        from_phone: str,
+        answer_url: str,
+        hangup_url: str,
+    ) -> OutboundCallResult: ...
+
+
+class MockTelephonyProvider:
+    """In-memory telephony provider for local dev and automated tests (never places real calls)."""
+
+    def __init__(self) -> None:
+        self.initiated_calls: list[dict[str, str]] = []
+        self.fail_next_call: str | None = None
+
+    async def initiate_outbound_call(
+        self,
+        *,
+        to_phone: str,
+        from_phone: str,
+        answer_url: str,
+        hangup_url: str,
+    ) -> OutboundCallResult:
+        if self.fail_next_call:
+            msg = self.fail_next_call
+            self.fail_next_call = None
+            raise TelephonyError(msg)
+        call_uuid = f"mock-out-{uuid.uuid4().hex[:12]}"
+        self.initiated_calls.append(
+            {
+                "call_uuid": call_uuid,
+                "to_phone": to_phone,
+                "from_phone": from_phone,
+                "answer_url": answer_url,
+                "hangup_url": hangup_url,
+            }
+        )
+        return OutboundCallResult(provider="mock", provider_call_uuid=call_uuid, status="ringing")
+
+
+class PlivoTelephonyProvider:
+    """Production Plivo outbound call initiator."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+
+    async def initiate_outbound_call(
+        self,
+        *,
+        to_phone: str,
+        from_phone: str,
+        answer_url: str,
+        hangup_url: str,
+    ) -> OutboundCallResult:
+        if not (self.settings.plivo_auth_id and self.settings.plivo_auth_token):
+            raise TelephonyError("PLIVO_AUTH_ID and PLIVO_AUTH_TOKEN are required for outbound calls.")
+        if not from_phone:
+            raise TelephonyError("PLIVO_FROM_NUMBER is required as caller ID for outbound calls.")
+
+        def _create() -> str:
+            import plivo  # type: ignore
+
+            client = plivo.RestClient(self.settings.plivo_auth_id, self.settings.plivo_auth_token)
+            resp = client.calls.create(
+                from_=from_phone,
+                to_=to_phone,
+                answer_url=answer_url,
+                answer_method="POST",
+                hangup_url=hangup_url,
+                hangup_method="POST",
+            )
+            return str(getattr(resp, "request_uuid", "") or getattr(resp, "call_uuid", "") or uuid.uuid4().hex)
+
+        try:
+            req_uuid = await asyncio.to_thread(_create)
+            return OutboundCallResult(provider="plivo", provider_call_uuid=req_uuid, status="queued")
+        except Exception as exc:
+            logger.exception("Plivo outbound call initiation failed")
+            raise TelephonyError(f"Plivo outbound call failed: {exc}") from exc
+
+
+_mock_telephony_singleton = MockTelephonyProvider()
+
+
+def get_telephony_provider(settings: Settings | None = None) -> TelephonyProvider:
+    s = settings or get_settings()
+    if s.telephony_provider == "plivo":
+        return PlivoTelephonyProvider(s)
+    return _mock_telephony_singleton
+
+
+def get_mock_telephony() -> MockTelephonyProvider:
+    return _mock_telephony_singleton
