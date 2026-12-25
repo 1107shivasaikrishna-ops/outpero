@@ -67,15 +67,15 @@ async def run_pipecat_plivo_call(
         raise RuntimeError("SARVAM_API_KEY is required for live voice calls.")
 
     # Imported lazily so Phase 1–3 backend runs cleanly without heavy audio deps.
-    from pipecat.frames.frames import EndFrame, TextFrame, TranscriptionFrame
-    from pipecat.pipeline.pipeline import Pipeline
-    from pipecat.pipeline.runner import PipelineRunner
-    from pipecat.pipeline.task import PipelineParams, PipelineTask
-    from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
-    from pipecat.serializers.plivo import PlivoFrameSerializer
-    from pipecat.services.sarvam.stt import SarvamRealtimeSTTService
-    from pipecat.services.sarvam.tts import SarvamTTSService
-    from pipecat.transports.websocket.fastapi import (
+    from pipecat.frames.frames import EndFrame, TextFrame, TranscriptionFrame  # type: ignore[import-not-found]
+    from pipecat.pipeline.pipeline import Pipeline  # type: ignore[import-not-found]
+    from pipecat.pipeline.runner import PipelineRunner  # type: ignore[import-not-found]
+    from pipecat.pipeline.task import PipelineParams, PipelineTask  # type: ignore[import-not-found]
+    from pipecat.processors.frame_processor import FrameDirection, FrameProcessor  # type: ignore[import-not-found]
+    from pipecat.serializers.plivo import PlivoFrameSerializer  # type: ignore[import-not-found]
+    from pipecat.services.sarvam.stt import SarvamRealtimeSTTService  # type: ignore[import-not-found]
+    from pipecat.services.sarvam.tts import SarvamTTSService  # type: ignore[import-not-found]
+    from pipecat.transports.websocket.fastapi import (  # type: ignore[import-not-found]
         FastAPIWebsocketParams,
         FastAPIWebsocketTransport,
     )

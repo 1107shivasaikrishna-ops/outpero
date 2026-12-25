@@ -53,6 +53,8 @@ async def send_chat_message(
         result = await agent_engine.handle_message(db, payload.session_id, payload.message)
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     session = agent_engine.get_session(payload.session_id)
     assert session is not None
     return ChatResponse(

@@ -89,6 +89,47 @@ GREETING_ONLY_RE = re.compile(
     r"^(hi|hello|hey|hii|good morning|good afternoon|good evening|namaste|namaskaram|నమస్కారం|नमस्ते)[!.\s]*$",
     re.IGNORECASE,
 )
+ACK_RE = re.compile(
+    r"^(ok|okay|k|kk|great|cool|awesome|nice|fine|sure|got it|alright|sounds good|perfect|సరే|ठीक है)[!.\s]*$",
+    re.IGNORECASE,
+)
+THANKS_RE = re.compile(
+    r"\b(thanks|thank you|thankyou|thx|tysm|appreciate it)\b|ధన్యవాదాలు|థాంక్స్|धन्यवाद|शुक्रिया",
+    re.IGNORECASE,
+)
+GOODBYE_RE = re.compile(
+    r"^(?:thank you[, ]+goodbye|thanks[, ]+bye|ok[, ]+bye|bye(?:\s*bye)?|goodbye|good\s*bye|"
+    r"end\s+(?:this\s+)?(?:conversation|call)|stop(?:\s+conversation)?|that'?s\s+all|"
+    r"i(?:\s+am|'m)\s+done|done|finished|finish|exit|no\s+more\s+help|"
+    r"no\s+thanks|no\s+thank\s+you|"
+    r"బై|అయిపోయింది|ఇంకేం\s+లేదు|अलविदा|बाय|हो\s+गया)[!.\s]*$",
+    re.IGNORECASE,
+)
+FALSE_TERMINATION_RE = re.compile(
+    r"\b(don't want to|do not want to|not yet|can i|how do i|before|after booking|not the call)\b|\?",
+    re.IGNORECASE,
+)
+EMAIL_STATUS_Q_RE = re.compile(
+    r"\b(when\s+(?:do|will)\s+i\s+(?:get|receive)\s+(?:my\s+)?(?:e?mail|confirmation)|"
+    r"did\s+you\s+send\s+(?:my\s+)?(?:e?mail|confirmation)|"
+    r"haven'?t\s+received\s+(?:my\s+)?(?:e?mail|confirmation)|"
+    r"(?:e?mail|confirmation)\s+(?:hasn'?t|has\s+not|didn'?t)\s+arrived|"
+    r"check\s+my\s+booking\s+e?mail)\b",
+    re.IGNORECASE,
+)
+EMAIL_RESEND_RE = re.compile(
+    r"\b(resend|send\s+(?:my\s+)?(?:e?mail|confirmation)\s+again|try\s+sending\s+(?:it\s+)?again|"
+    r"retry\s+(?:the\s+)?e?mail)\b",
+    re.IGNORECASE,
+)
+NEW_BOOKING_RE = re.compile(
+    r"\b(book another|another appointment|second appointment|another service|new booking|schedule another|one more appointment|book one more)\b",
+    re.IGNORECASE,
+)
+EXISTING_BOOKING_Q_RE = re.compile(
+    r"\b(when is my appointment|my booking|appointment details|what did i book|which slot|what time is my)\b",
+    re.IGNORECASE,
+)
 GREETING_WORDS = {"hi", "hello", "hey", "hii", "namaste", "namaskaram", "ok", "okay", "yes", "no", "test"}
 DATE_ISO_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 NAME_RE = re.compile(
@@ -155,8 +196,10 @@ class AgentEngine:
     Enforces readback confirmation, grounded prices/slots, and 2-strike handover in code.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, calendar_provider=None, email_provider=None) -> None:
         self._sessions: dict[str, AgentSession] = {}
+        self._calendar_provider = calendar_provider
+        self._email_provider = email_provider
 
     def get_session(self, session_id: str) -> AgentSession | None:
         return self._sessions.get(session_id)
@@ -248,6 +291,8 @@ class AgentEngine:
         session = self._sessions.get(session_id)
         if not session:
             raise KeyError("Session not found or expired")
+        if session.state == "ended":
+            raise ValueError("Conversation has already ended. Please start a new session.")
 
         settings = get_settings()
         lead = (await db.execute(select(Lead).where(Lead.id == session.lead_id))).scalar_one()
@@ -269,6 +314,13 @@ class AgentEngine:
             reply = await self._trigger_handover(db, session, lead, call, reason="requested")
         elif session.state == "handed_over":
             reply = handover_text(session.language, reason="requested")
+        # 2. Global termination / goodbye intent BEFORE field extraction & fallback
+        elif self._is_termination_intent(text):
+            reply = self._terminate_conversation(session, call, settings.business_name)
+        elif session.state == "booked":
+            reply = await self._handle_post_booking_turn(db, session, lead, call, settings.business_name, text)
+        elif session.state == "await_new_booking_confirm":
+            reply = self._handle_new_booking_confirm(session, text)
         else:
             # Handle identity questions honestly before field extraction so questions
             # like "Did I tell my name is Shiva?" are never misparsed as giving a name.
@@ -358,9 +410,10 @@ class AgentEngine:
         )
 
     async def end_session(self, db: AsyncSession, session_id: str, duration_seconds: int | None = None) -> Call | None:
-        session = self._sessions.pop(session_id, None)
+        session = self._sessions.get(session_id)
         if not session:
             return None
+        session.state = "ended"
         call = (await db.execute(select(Call).where(Call.id == session.call_id))).scalar_one_or_none()
         if not call:
             return None
@@ -383,6 +436,138 @@ class AgentEngine:
         await db.commit()
         await db.refresh(call)
         return call
+
+    def _is_termination_intent(self, text: str) -> bool:
+        if FALSE_TERMINATION_RE.search(text) or CANCEL_RE.search(text):
+            return False
+        return bool(GOODBYE_RE.match(text.strip()))
+
+    def _terminate_conversation(self, session: AgentSession, call: Call, business_name: str) -> str:
+        session.state = "ended"
+        call.status = CallStatus.completed
+        call.ended_at = call.ended_at or datetime.now(UTC)
+        call.outcome = "booked" if session.appointment_id else "completed"
+        name_part = f", {session.name}" if session.name else ""
+        if session.language == "te-IN":
+            return f"{business_name} ను సంప్రదించినందుకు ధన్యవాదాలు{name_part}. శుభ దినం. బై!"
+        if session.language == "hi-IN":
+            return f"{business_name} से संपर्क करने के लिए धन्यवाद{name_part}। आपका दिन शुभ हो। अलविदा!"
+        if session.appointment_id:
+            return f"Thank you for contacting {business_name}{name_part}. Your booking is confirmed. Have a wonderful day. Goodbye!"
+        return f"Thank you for contacting {business_name}{name_part}. Have a wonderful day. Goodbye!"
+
+    async def _handle_post_booking_turn(
+        self,
+        db: AsyncSession,
+        session: AgentSession,
+        lead: Lead,
+        call: Call,
+        business_name: str,
+        text: str,
+    ) -> str:
+        slot_label = session.selected_slot[2] if session.selected_slot else "your selected time"
+        name_part = f", {session.name}" if session.name else ""
+
+        if NEW_BOOKING_RE.search(text):
+            session.state = "await_new_booking_confirm"
+            return "I can help with that. Would you like to start a new appointment booking?"
+
+        if CANCEL_RE.search(text):
+            return self._cancel_or_reschedule_reply(session.language)
+
+        appt: Appointment | None = None
+        if session.appointment_id:
+            appt = (
+                await db.execute(select(Appointment).where(Appointment.id == session.appointment_id))
+            ).scalar_one_or_none()
+
+        if EMAIL_RESEND_RE.search(text):
+            if not appt:
+                return "Your appointment is confirmed, but I cannot currently verify the email status. Our team can help check it."
+            if appt.email_status.value == "sent":
+                return (
+                    "Your confirmation email was already sent to "
+                    f"{appt.attendee_email}. Please also check your spam or promotions folder if you cannot find it."
+                )
+            outcome = await book_appointment_idempotent(
+                db,
+                lead=lead,
+                starts_at=appt.starts_at,
+                ends_at=appt.ends_at,
+                attendee_email=appt.attendee_email,
+                service_id=appt.service_id,
+                resource_id=appt.resource_id,
+                call_id=appt.call_id,
+                idempotency_key=appt.idempotency_key,
+                changed_by_type="agent",
+                calendar=self._calendar_provider,
+                email_provider=self._email_provider,
+            )
+            if outcome.email_ok:
+                return (
+                    "I've resent your confirmation email to "
+                    f"{appt.attendee_email}. Please also check your spam or promotions folder if you cannot find it."
+                )
+            return (
+                "I tried resending the confirmation email, but it still could not be sent right now. "
+                "I've logged a follow-up for our team to email you manually."
+            )
+
+        if EMAIL_STATUS_Q_RE.search(text) or EXISTING_BOOKING_Q_RE.search(text):
+            if not appt:
+                return "Your appointment is confirmed, but I cannot currently verify the email status. Our team can help check it."
+            es = appt.email_status.value
+            if es == "sent":
+                return (
+                    f"Your appointment for {slot_label} is confirmed, and your confirmation email was successfully sent. "
+                    "Please also check your spam or promotions folder if you cannot find it."
+                )
+            if es == "failed":
+                return (
+                    "Your appointment is confirmed, but the confirmation email could not be sent. "
+                    "I can try sending it again or arrange for our team to follow up."
+                )
+            if es == "pending":
+                return "Your appointment is confirmed. Your confirmation email is still being processed."
+            return "Your appointment is confirmed, but I cannot currently verify the email status. Our team can help check it."
+
+        if THANKS_RE.search(text):
+            if session.language == "te-IN":
+                return f"స్వాగతం{name_part}! {business_name} ను ఎంచుకున్నందుకు ధన్యవాదాలు."
+            if session.language == "hi-IN":
+                return f"आपका स्वागत है{name_part}! {business_name} को चुनने के लिए धन्यवाद। आपका दिन शुभ हो!"
+            return f"You're welcome{name_part}! Thank you for choosing {business_name}. Have a wonderful day!"
+
+        if ACK_RE.match(text):
+            if session.language == "te-IN":
+                return f"మీ అపాయింట్‌మెంట్ ({slot_label}) నిర్ధారించబడింది. ఇంకేమైనా సహాయం కావాలా?"
+            if session.language == "hi-IN":
+                return f"आपका अपॉइंटमेंट ({slot_label}) कन्फर्म हो गया है। क्या मैं आपकी और कोई मदद कर सकती हूँ?"
+            return f"You're welcome! Your appointment for {slot_label} is confirmed. Is there anything else I can help you with?"
+
+        return (
+            f"Your appointment for {slot_label} is confirmed. "
+            "Let me know if you have any questions about it, want to book another appointment, or say 'bye' to finish."
+        )
+
+    def _handle_new_booking_confirm(self, session: AgentSession, text: str) -> str:
+        if YES_RE.search(text) and not NO_RE.search(text):
+            session.state = "collect_info"
+            session.requirement = None
+            session.service_id = None
+            session.preferred_date = None
+            session.offered_slots = []
+            session.selected_slot = None
+            session.readback_confirmed = False
+            session.booking_succeeded = False
+            session.booking_attempt_id = uuid.uuid4().hex
+            session.stuck_count = 0
+            return "Great! What service or requirement would you like to book for your new appointment?"
+        if GOODBYE_RE.search(text):
+            session.state = "ended"
+            return "Thank you for calling. Your existing booking remains confirmed. Goodbye!"
+        session.state = "booked"
+        return "Okay, I've kept your existing booking as is. Is there anything else I can help you with?"
 
     def _extract_fields(self, text: str, session: AgentSession, services: list[Service], tz_name: str) -> None:
         if m := EMAIL_RE.search(text):
@@ -613,7 +798,11 @@ class AgentEngine:
                 duration = svc.duration_minutes
         try:
             slots = await find_available_slots(
-                db, preferred_date=session.preferred_date, duration_minutes=duration, limit=3
+                db,
+                preferred_date=session.preferred_date,
+                duration_minutes=duration,
+                limit=3,
+                calendar=self._calendar_provider,
             )
         except CalendarError as exc:
             logger.warning("Calendar check failed during agent turn: %s", exc)
@@ -699,7 +888,9 @@ class AgentEngine:
                                 pref = date.fromisoformat(args["preferred_date"])
                             except ValueError:
                                 pref = None
-                        slots = await find_available_slots(db, preferred_date=pref, limit=3)
+                        slots = await find_available_slots(
+                            db, preferred_date=pref, limit=3, calendar=self._calendar_provider
+                        )
                         session.offered_slots = slots
                         session.state = "offer_slots" if slots else session.state
                         result_str = json.dumps([{"index": i + 1, "label": lbl} for i, (_, _, lbl) in enumerate(slots)])
@@ -756,9 +947,12 @@ class AgentEngine:
                 booking_attempt_id=session.booking_attempt_id,
                 confirmed_by_caller=True,
                 changed_by_type="agent",
+                calendar=self._calendar_provider,
+                email_provider=self._email_provider,
             )
             session.state = "booked"
             session.booking_succeeded = True
+            session.offered_slots = []
             session.appointment_id = outcome.appointment.id
             call.outcome = "booked" if outcome.calendar_ok else "booked_with_sync_error"
             return outcome.user_message, outcome.appointment
@@ -766,7 +960,9 @@ class AgentEngine:
             session.state = "offer_slots"
             session.selected_slot = None
             session.readback_confirmed = False
-            session.offered_slots = await find_available_slots(db, preferred_date=session.preferred_date, limit=3)
+            session.offered_slots = await find_available_slots(
+                db, preferred_date=session.preferred_date, limit=3, calendar=self._calendar_provider
+            )
             return f"Sorry, {label} was just taken. Please pick another available slot.", None
 
     async def _trigger_handover(

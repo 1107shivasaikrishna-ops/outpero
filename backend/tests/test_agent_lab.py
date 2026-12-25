@@ -2,8 +2,23 @@ from __future__ import annotations
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 
+from app.api.agent_lab import _isolated_db
+from app.db.models import Service
 from tests.conftest import login_headers
+
+
+@pytest.mark.asyncio
+async def test_isolated_db_creates_and_queries_sqlite():
+    db, engine = await _isolated_db()
+    try:
+        services = (await db.execute(select(Service))).scalars().all()
+        assert len(services) == 1
+        assert services[0].code == "consultation"
+    finally:
+        await db.close()
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

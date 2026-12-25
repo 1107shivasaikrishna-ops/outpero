@@ -322,7 +322,7 @@ async def run_scenarios(
         db, engine = await _isolated_db()
         cal = MockCalendarProvider()
         mail = MockEmailProvider()
-        lab_engine = AgentEngine()
+        lab_engine = AgentEngine(calendar_provider=cal, email_provider=mail)
         try:
             data = await scn.runner(db, lab_engine, cal, mail)
             results.append(

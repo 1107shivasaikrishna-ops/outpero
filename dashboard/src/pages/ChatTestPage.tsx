@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
-import { Mic, MicOff, Send, Volume2, VolumeX } from 'lucide-react';
+import { Mic, MicOff, PhoneOff, Send, Volume2, VolumeX } from 'lucide-react';
 import { api } from '../api';
 
 interface Msg {
@@ -23,6 +23,7 @@ export function ChatTestPage() {
   const [phone, setPhone] = useState('+919876500001');
   const [lang, setLang] = useState('en-IN');
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [ended, setEnded] = useState(false);
   const [messages, setMessages] = useState<Msg[]>([]);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
@@ -32,6 +33,16 @@ export function ChatTestPage() {
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const activeSessionRef = useRef<string | null>(null);
   const endedSessionsRef = useRef<Set<string>>(new Set());
+
+  function stopVoiceHardware() {
+    window.speechSynthesis?.cancel();
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      // Ignore if recognition already stopped
+    }
+    setListening(false);
+  }
 
   function endSessionSafely(id: string | null) {
     if (!id || endedSessionsRef.current.has(id)) return;
@@ -45,8 +56,7 @@ export function ChatTestPage() {
 
   useEffect(() => {
     return () => {
-      window.speechSynthesis?.cancel();
-      recognitionRef.current?.stop();
+      stopVoiceHardware();
       endSessionSafely(activeSessionRef.current);
     };
   }, []);
@@ -64,11 +74,13 @@ export function ChatTestPage() {
   }
 
   async function startSession() {
-    if (sessionId) {
+    if (sessionId && !ended) {
       endSessionSafely(sessionId);
     }
+    stopVoiceHardware();
     setBusy(true);
     setVoiceNote('');
+    setEnded(false);
     try {
       const res = await api.chatStart(phone, lang);
       activeSessionRef.current = res.session_id;
@@ -80,8 +92,24 @@ export function ChatTestPage() {
     }
   }
 
+  async function handleEndConversation() {
+    if (!sessionId || ended || busy) return;
+    stopVoiceHardware();
+    setBusy(true);
+    setVoiceNote('');
+    try {
+      await api.chatEnd(sessionId);
+      endedSessionsRef.current.add(sessionId);
+      setEnded(true);
+    } catch (err) {
+      setVoiceNote(err instanceof Error ? err.message : 'Failed to end conversation');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function sendText(text: string) {
-    if (!sessionId || !text.trim()) return;
+    if (!sessionId || ended || !text.trim()) return;
     const clean = text.trim();
     setMessages((m) => [...m, { role: 'caller', text: clean }]);
     setBusy(true);
@@ -96,6 +124,13 @@ export function ChatTestPage() {
         },
       ]);
       speak(res.reply, res.language);
+      if (res.state === 'ended' || res.state === 'handed_over') {
+        setEnded(true);
+        endedSessionsRef.current.add(sessionId);
+        stopVoiceHardware();
+      }
+    } catch (err) {
+      setVoiceNote(err instanceof Error ? err.message : 'Message failed');
     } finally {
       setBusy(false);
     }
@@ -103,14 +138,14 @@ export function ChatTestPage() {
 
   async function send(e: FormEvent) {
     e.preventDefault();
-    if (!input.trim()) return;
+    if (!input.trim() || ended) return;
     const text = input;
     setInput('');
     await sendText(text);
   }
 
   function toggleMic() {
-    if (!sessionId) return;
+    if (!sessionId || ended) return;
     if (listening) {
       recognitionRef.current?.stop();
       setListening(false);
@@ -168,7 +203,7 @@ export function ChatTestPage() {
             setVoiceEnabled(!voiceEnabled);
           }}
           className={`inline-flex items-center gap-2 px-3 py-2 rounded-lg border text-sm font-medium ${
-            voiceEnabled ? 'bg-indigo-50 border-indigo-200 text-indigo-700' : 'bg-white border-slate-300 text-slate-600'
+            voiceEnabled ? 'bg-violet-50 border-violet-200 text-violet-700' : 'bg-white border-slate-300 text-slate-600'
           }`}
         >
           {voiceEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
@@ -192,11 +227,33 @@ export function ChatTestPage() {
         <button
           onClick={() => void startSession()}
           disabled={busy}
-          className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium"
+          className="px-4 py-2 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-sm font-medium"
         >
-          {sessionId ? 'Restart Call' : 'Start Voice Call'}
+          {sessionId && !ended ? 'Restart Call' : 'Start Voice Call'}
         </button>
+        {sessionId && !ended && (
+          <button
+            type="button"
+            onClick={() => void handleEndConversation()}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-sm font-medium"
+          >
+            <PhoneOff className="w-4 h-4" />
+            End Conversation
+          </button>
+        )}
       </div>
+
+      {ended && (
+        <div className="p-3 rounded-lg bg-slate-100 border border-slate-300 text-slate-700 text-sm flex items-center justify-between">
+          <span><strong>Conversation ended.</strong> Transcript and booking records are saved.</span>
+          <button
+            onClick={() => void startSession()}
+            className="text-xs font-semibold text-violet-700 hover:underline"
+          >
+            Start New Session
+          </button>
+        </div>
+      )}
 
       {voiceNote && (
         <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs">
@@ -214,7 +271,7 @@ export function ChatTestPage() {
             messages.map((m, i) => (
               <div key={i} className={`flex ${m.role === 'caller' ? 'justify-end' : 'justify-start'}`}>
                 <div className={`max-w-[80%] rounded-xl px-3.5 py-2.5 text-sm ${
-                  m.role === 'caller' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-900'
+                  m.role === 'caller' ? 'bg-violet-600 text-white' : 'bg-slate-100 text-slate-900'
                 }`}>
                   <div>{m.text}</div>
                   {m.meta && <div className="text-[11px] opacity-70 mt-1">{m.meta}</div>}
@@ -226,7 +283,7 @@ export function ChatTestPage() {
         <form onSubmit={send} className="p-3 border-t flex gap-2">
           <button
             type="button"
-            disabled={!sessionId || busy}
+            disabled={!sessionId || ended || busy}
             onClick={toggleMic}
             title={listening ? 'Stop listening' : 'Speak into microphone'}
             className={`px-3.5 py-2 rounded-lg border text-sm font-medium inline-flex items-center gap-1.5 transition ${
@@ -239,15 +296,15 @@ export function ChatTestPage() {
             {listening ? 'Listening...' : 'Speak'}
           </button>
           <input
-            disabled={!sessionId || busy}
+            disabled={!sessionId || ended || busy}
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Or type caller reply (English, Telugu, or Hindi)..."
-            className="flex-1 px-3.5 py-2 border rounded-lg text-sm outline-none focus:ring-2 focus:ring-indigo-500"
+            placeholder={ended ? 'Conversation ended — start a new session to continue' : 'Or type caller reply (English, Telugu, or Hindi)...'}
+            className="flex-1 px-3.5 py-2 border rounded-lg text-sm outline-none focus:ring-2 focus:ring-violet-500 disabled:bg-slate-50"
           />
           <button
-            disabled={!sessionId || busy || !input.trim()}
-            className="px-4 py-2 rounded-lg bg-indigo-600 disabled:opacity-50 text-white"
+            disabled={!sessionId || ended || busy || !input.trim()}
+            className="px-4 py-2 rounded-lg bg-violet-600 disabled:opacity-50 text-white"
           >
             <Send className="w-4 h-4" />
           </button>
