@@ -1,0 +1,50 @@
+services:
+  - type: web
+    name: outpero-backend
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    dockerBuildArgs:
+      INSTALL_VOICE: "false"
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: BUSINESS_NAME
+        value: Ekatha Apps
+      - key: BUSINESS_TIMEZONE
+        value: Asia/Kolkata
+      - key: DATABASE_URL
+        sync: false
+      - key: SECRET_KEY
+        generateValue: true
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ADMIN_NAME
+        value: Ekatha Admin
+      - key: CORS_ORIGINS
+        sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: VERIFY_PLIVO_WEBHOOKS
+        value: "true"
+      - key: EMAIL_PROVIDER
+        value: mock
+      - key: GOOGLE_CALENDAR_PROVIDER
+        value: mock
+
+  - type: web
+    name: outpero-dashboard
+    runtime: static
+    rootDir: dashboard
+    buildCommand: npm install && npm run build
+    staticPublishPath: dist
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      - key: VITE_API_URL
+        sync: false

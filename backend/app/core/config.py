@@ -3,11 +3,47 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_DIR = Path(__file__).resolve().parents[3]
+
+
+def parse_async_database_url(raw_url: str) -> tuple[str, dict[str, object]]:
+    """Normalize Postgres/Neon URLs for SQLAlchemy asyncpg and extract SSL connect_args."""
+    url = raw_url.strip()
+    if url.startswith("sqlite"):
+        return url, {"check_same_thread": False}
+    if url.startswith("postgres://"):
+        url = "postgresql+asyncpg://" + url[len("postgres://") :]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql://") :]
+    elif url.startswith("postgresql+psycopg2://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql+psycopg2://") :]
+    elif url.startswith("postgresql+psycopg://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql+psycopg://") :]
+
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    connect_args: dict[str, object] = {}
+
+    ssl_modes = [v.lower() for v in qs.pop("sslmode", [])]
+    ssl_flags = [v.lower() for v in qs.pop("ssl", [])]
+    qs.pop("channel_binding", None)  # unsupported kwarg in asyncpg
+
+    needs_ssl = (
+        any(m in ("require", "verify-ca", "verify-full", "prefer") for m in ssl_modes)
+        or any(f in ("true", "1", "require") for f in ssl_flags)
+        or (parsed.hostname or "").endswith(".neon.tech")
+    )
+    if needs_ssl:
+        connect_args["ssl"] = "require"
+
+    clean_query = urlencode([(k, v) for k, vals in qs.items() for v in vals])
+    clean_url = urlunparse(parsed._replace(query=clean_query))
+    return clean_url, connect_args
 
 
 class Settings(BaseSettings):
@@ -97,8 +133,18 @@ class Settings(BaseSettings):
     verify_plivo_webhooks: bool = True
 
     @property
+    def async_database_url(self) -> str:
+        url, _ = parse_async_database_url(self.database_url)
+        return url
+
+    @property
+    def db_connect_args(self) -> dict[str, object]:
+        _, connect_args = parse_async_database_url(self.database_url)
+        return connect_args
+
+    @property
     def cors_origin_list(self) -> list[str]:
-        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        return [o.strip().rstrip("/") for o in self.cors_origins.split(",") if o.strip()]
 
     @property
     def weekly_hours(self) -> dict[int, str]:

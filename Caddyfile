@@ -6,7 +6,7 @@
 # and forwards Host, X-Forwarded-Proto, and X-Forwarded-Host by default so
 # Plivo V3 webhook and WebSocket signature verification see the public URL.
 
-{ $APP_DOMAIN:localhost} {
+{$APP_DOMAIN:localhost} {
 	encode gzip
 
 	# Plivo HTTP webhooks & bidirectional 8 kHz WebSocket media stream
