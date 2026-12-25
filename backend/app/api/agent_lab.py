@@ -84,7 +84,7 @@ async def _isolated_db() -> tuple[AsyncSession, Any]:
 
 async def _scn_new_customer_booking(db: AsyncSession, eng: AgentEngine, cal: MockCalendarProvider, mail: MockEmailProvider):
     s, greeting, lead = await eng.start_session(db, phone="9876500101", language="en-IN")
-    assert "AI assistant" in greeting
+    assert "Thanks for contacting" in greeting
     r1 = await eng.handle_message(db, s.session_id, "My name is Rahul, need consultation, rahul@example.com")
     assert r1.state == "offer_slots"
     r2 = await eng.handle_message(db, s.session_id, "1")
@@ -147,7 +147,7 @@ async def _scn_general_question_and_stuck_handover(db: AsyncSession, eng: AgentE
 
 async def _scn_telugu_booking(db: AsyncSession, eng: AgentEngine, _cal: MockCalendarProvider, _mail: MockEmailProvider):
     s, greeting, _ = await eng.start_session(db, phone="9876500106", language="te-IN")
-    assert "AI అసిస్టెంట్" in greeting
+    assert "నమస్కారం" in greeting
     r1 = await eng.handle_message(db, s.session_id, "నా పేరు లక్ష్మీ, నాకు అపాయింట్‌మెంట్ కావాలి, lakshmi@example.com")
     assert r1.state == "offer_slots"
     await eng.handle_message(db, s.session_id, "1")
@@ -164,7 +164,7 @@ async def _scn_telugu_booking(db: AsyncSession, eng: AgentEngine, _cal: MockCale
 
 async def _scn_hindi_booking(db: AsyncSession, eng: AgentEngine, _cal: MockCalendarProvider, _mail: MockEmailProvider):
     s, greeting, _ = await eng.start_session(db, phone="9876500107", language="hi-IN")
-    assert "AI असिस्टेंट" in greeting
+    assert "नमस्ते" in greeting
     r1 = await eng.handle_message(db, s.session_id, "मेरा नाम राजेश, मुझे अपॉइंटमेंट चाहिए, rajesh@example.com")
     assert r1.state == "offer_slots"
     await eng.handle_message(db, s.session_id, "1")

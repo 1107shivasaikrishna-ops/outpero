@@ -130,6 +130,25 @@ EXISTING_BOOKING_Q_RE = re.compile(
     r"\b(when is my appointment|my booking|appointment details|what did i book|which slot|what time is my)\b",
     re.IGNORECASE,
 )
+WHY_INFO_Q_RE = re.compile(
+    r"\bwhy\b.*\b(email|e-mail|mail|phone|number|name)\b",
+    re.IGNORECASE,
+)
+WEEKDAY_MAP = {
+    "monday": 0, "mon": 0,
+    "tuesday": 1, "tue": 1,
+    "wednesday": 2, "wed": 2,
+    "thursday": 3, "thu": 3,
+    "friday": 4, "fri": 4,
+    "saturday": 5, "sat": 5,
+    "sunday": 6, "sun": 6,
+}
+TIME_QUERY_RE = re.compile(
+    r"(?:\b(?:at|around|by|for)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b|\b(\d{1,2}):(\d{2})\s*(am|pm)?\b|\b(\d{1,2})\s*(am|pm)\b)",
+    re.IGNORECASE,
+)
+PART_OF_DAY_RE = re.compile(r"\b(morning|afternoon|evening)\b", re.IGNORECASE)
+EARLIER_RE = re.compile(r"\b(earlier|sooner|earliest)\b", re.IGNORECASE)
 GREETING_WORDS = {"hi", "hello", "hey", "hii", "namaste", "namaskaram", "ok", "okay", "yes", "no", "test"}
 DATE_ISO_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 NAME_RE = re.compile(
@@ -277,7 +296,7 @@ class AgentEngine:
             settings.business_name,
             language=chosen_lang,
             stored_profile_name=stored_name,
-            disclosure_enabled=settings.disclosure_recording_enabled,
+            disclosure_enabled=settings.disclosure_recording_enabled and provider != "chat",
         )
         session.history.append({"role": "assistant", "content": greeting})
         await append_transcript_turn(db, call.id, "agent", greeting, language=chosen_lang, latency_ms=0)
@@ -353,6 +372,11 @@ class AgentEngine:
                     reply = self._grounded_services_reply(services, session)
                 elif CANCEL_RE.search(text):
                     reply = self._cancel_or_reschedule_reply(session.language)
+                elif WHY_INFO_Q_RE.search(text):
+                    reply = (
+                        "We ask for your name, email, and service so we can book the right slot and send your confirmation details. "
+                        f"{self._next_prompt_suffix(session)}"
+                    )
                 elif GREETING_ONLY_RE.match(text):
                     reply = self._greeting_follow_up(session)
                 else:
@@ -587,18 +611,9 @@ class AgentEngine:
                 session.name = normalized_name
                 session.identity_status = "confirmed"
                 session.just_gave_name = True
-        if m := DATE_ISO_RE.search(text):
-            try:
-                session.preferred_date = date.fromisoformat(m.group(1))
-            except ValueError:
-                pass
-        else:
-            low = text.lower()
-            today_local = datetime.now(UTC).astimezone(get_business_tz()).date()
-            if "tomorrow" in low or "రేపు" in text or "कल" in text:
-                session.preferred_date = today_local + timedelta(days=1)
-            elif "today" in low or "ఈరోజు" in text or "आज" in text:
-                session.preferred_date = today_local
+        req_date, _, _, _ = self._parse_date_time_query(text, tz_name)
+        if req_date:
+            session.preferred_date = req_date
 
         # Match against configured services only
         low = text.lower()
@@ -727,6 +742,168 @@ class AgentEngine:
             return "सटीक कीमत हमारी टीम आपकी ज़रूरत देखकर कन्फर्म करेगी — मैं अंदाज़ा नहीं लगा सकती। क्या मैं आपके लिए एक स्लॉट बुक कर दूँ?"
         return "Our team will confirm the exact pricing based on your requirement — I can't quote unverified prices. Would you like to book a consultation slot?"
 
+    def _parse_date_time_query(
+        self, text: str, tz_name: str
+    ) -> tuple[date | None, tuple[int, int] | None, str | None, bool]:
+        """Parse natural date, time, part-of-day, or earlier-slot requests in business timezone."""
+        low = text.lower()
+        today_local = datetime.now(UTC).astimezone(get_business_tz()).date()
+        req_date: date | None = None
+
+        if m := DATE_ISO_RE.search(text):
+            try:
+                req_date = date.fromisoformat(m.group(1))
+            except ValueError:
+                req_date = None
+        elif "tomorrow" in low or "రేపు" in text or "कल" in text:
+            req_date = today_local + timedelta(days=1)
+        elif "today" in low or "ఈరోజు" in text or "आज" in text:
+            req_date = today_local
+        else:
+            for name, wd in WEEKDAY_MAP.items():
+                if re.search(rf"\b{name}\b", low):
+                    delta = (wd - today_local.weekday()) % 7
+                    req_date = today_local + timedelta(days=delta)
+                    break
+
+        req_time: tuple[int, int] | None = None
+        if tm := TIME_QUERY_RE.search(low):
+            h_str = tm.group(1) or tm.group(4) or tm.group(7)
+            m_str = tm.group(2) or tm.group(5) or "0"
+            ampm = (tm.group(3) or tm.group(6) or tm.group(8) or "").lower()
+            hour = int(h_str)
+            minute = int(m_str)
+            if 0 <= hour <= 23 and 0 <= minute < 60:
+                if ampm == "pm" and hour < 12:
+                    hour += 12
+                elif ampm == "am" and hour == 12:
+                    hour = 0
+                elif not ampm and 1 <= hour <= 7:
+                    hour += 12
+                req_time = (hour, minute)
+
+        part_of_day = pm.group(1).lower() if (pm := PART_OF_DAY_RE.search(low)) else None
+        wants_earlier = bool(EARLIER_RE.search(low))
+        return req_date, req_time, part_of_day, wants_earlier
+
+    async def _handle_date_time_query(
+        self,
+        db: AsyncSession,
+        session: AgentSession,
+        lead: Lead,
+        call: Call,
+        services: list[Service],
+        req_date: date | None,
+        req_time: tuple[int, int] | None,
+        part_of_day: str | None,
+        wants_earlier: bool,
+    ) -> str:
+        """Check real calendar availability for natural date/time requests without losing customer info."""
+        tz = get_business_tz()
+        target_date = req_date or session.preferred_date
+        duration = None
+        if session.service_id:
+            svc = next((s for s in services if s.id == session.service_id), None)
+            if svc:
+                duration = svc.duration_minutes
+
+        try:
+            slots = await find_available_slots(
+                db,
+                preferred_date=target_date,
+                duration_minutes=duration,
+                limit=12,
+                calendar=self._calendar_provider,
+            )
+            if target_date:
+                day_slots = [s for s in slots if s[0].astimezone(tz).date() == target_date]
+            else:
+                day_slots = slots
+            fallback_slots = slots[:3] if slots else await find_available_slots(
+                db, preferred_date=None, duration_minutes=duration, limit=3, calendar=self._calendar_provider
+            )
+        except CalendarError as exc:
+            logger.warning("Calendar check failed during date/time query: %s", exc)
+            await create_follow_up(
+                db,
+                reason="calendar_failed",
+                lead_id=lead.id,
+                call_id=call.id,
+                notes=f"Live availability check failed: {exc}",
+            )
+            return self._calendar_unavailable_reply(session.language)
+
+        if req_date:
+            session.preferred_date = req_date
+
+        # 1. Exact time check (e.g. "Is Saturday at 10:30 available?" / "Why not Saturday at 10:30?" / "11 AM")
+        if req_time is not None:
+            pool = day_slots if target_date else slots
+            matched = [
+                s for s in pool
+                if (s[0].astimezone(tz).hour, s[0].astimezone(tz).minute) == req_time
+            ]
+            if matched:
+                others = [s for s in (day_slots or fallback_slots) if s != matched[0]][:2]
+                session.offered_slots = [matched[0], *others]
+                session.state = "offer_slots"
+                session.stuck_count = 0
+                options = " ".join(f"{i+1}) {lbl}." for i, (_, _, lbl) in enumerate(session.offered_slots))
+                return f"Yes, {matched[0][2]} is available! Reply 1 to select it, or pick another option: {options}"
+
+            alternatives = (day_slots or fallback_slots)[:3]
+            if not alternatives:
+                return self._no_slots_reply(session.language)
+            session.offered_slots = alternatives
+            session.state = "offer_slots"
+            session.stuck_count = 0
+            req_t_str = f"{req_time[0]:02d}:{req_time[1]:02d}"
+            day_str = target_date.strftime("%a %d %b") if target_date else "that day"
+            options = " ".join(f"{i+1}) {lbl}." for i, (_, _, lbl) in enumerate(alternatives))
+            return (
+                f"Sorry, {day_str} at {req_t_str} IST is not available (it is either already booked or outside available hours). "
+                f"Here are the nearest available slots: {options} Please say 1, 2, or 3."
+            )
+
+        # 2. Part-of-day check (morning / afternoon / evening)
+        if part_of_day:
+            pool = day_slots if target_date else slots
+            if part_of_day == "morning":
+                filtered = [s for s in pool if s[0].astimezone(tz).hour < 12]
+            elif part_of_day == "afternoon":
+                filtered = [s for s in pool if 12 <= s[0].astimezone(tz).hour < 17]
+            else:
+                filtered = [s for s in pool if s[0].astimezone(tz).hour >= 17]
+            chosen = filtered[:3]
+            if chosen:
+                session.offered_slots = chosen
+                session.state = "offer_slots"
+                session.stuck_count = 0
+                options = " ".join(f"{i+1}) {lbl}." for i, (_, _, lbl) in enumerate(chosen))
+                return f"Here are our available {part_of_day} slots: {options} Please say 1, 2, or 3."
+            alternatives = (day_slots or fallback_slots)[:3]
+            if not alternatives:
+                return self._no_slots_reply(session.language)
+            session.offered_slots = alternatives
+            session.state = "offer_slots"
+            session.stuck_count = 0
+            options = " ".join(f"{i+1}) {lbl}." for i, (_, _, lbl) in enumerate(alternatives))
+            return f"We don't have any {part_of_day} openings for that day, but these slots are available: {options} Please say 1, 2, or 3."
+
+        # 3. Earlier slot or specific date query
+        chosen = (day_slots or fallback_slots)[:3]
+        if not chosen:
+            return self._no_slots_reply(session.language)
+        session.offered_slots = chosen
+        session.state = "offer_slots"
+        session.stuck_count = 0
+        options = " ".join(f"{i+1}) {lbl}." for i, (_, _, lbl) in enumerate(chosen))
+        if target_date and not day_slots:
+            return f"We don't have openings on {target_date.strftime('%a %d %b')}. Here are our earliest available slots: {options} Please say 1, 2, or 3."
+        if wants_earlier:
+            return f"Here are our earliest available slots: {options} Please say 1, 2, or 3."
+        return f"Here are the available slots: {options} Please say 1, 2, or 3."
+
     async def _deterministic_turn(
         self,
         db: AsyncSession,
@@ -736,8 +913,16 @@ class AgentEngine:
         services: list[Service],
         text: str,
     ) -> tuple[str, Appointment | None]:
-        # If offering slots, look for slot selection
+        # If offering slots, check date/time availability questions first, then slot selection
         if session.state == "offer_slots" and session.offered_slots:
+            req_date, req_time, part_of_day, wants_earlier = self._parse_date_time_query(
+                text, get_settings().business_timezone
+            )
+            if req_date or req_time or part_of_day or wants_earlier:
+                return await self._handle_date_time_query(
+                    db, session, lead, call, services, req_date, req_time, part_of_day, wants_earlier
+                ), None
+
             m = SLOT_CHOICE_RE.search(text)
             if m:
                 idx = WORD_TO_IDX.get(m.group(1).lower())

@@ -13,25 +13,25 @@ def greeting_text(
         disc = " ఈ కాల్‌ను మీ బుకింగ్ సహాయం కోసం ట్రాన్స్‌క్రైబ్ చేస్తాము; మీకు మనిషితో మాట్లాడాలనిపిస్తే 'ఏజెంట్' అని చెప్పండి." if disclosure_enabled else ""
         if stored_profile_name:
             return (
-                f"నమస్కారం! {business_name} కి స్వాగతం. నేను AI అసిస్టెంట్‌ని.{disc} "
+                f"నమస్కారం! {business_name} ను సంప్రదించినందుకు ధన్యవాదాలు.{disc} "
                 f"ఈ నంబర్‌తో {stored_profile_name} పేరుతో ప్రొఫైల్ కనిపిస్తోంది. మీరు {stored_profile_name} గారేనా?"
             )
-        return f"నమస్కారం! {business_name} కి స్వాగతం. నేను AI అసిస్టెంట్‌ని.{disc} దయచేసి మీ పేరు మరియు మీకు కావలసిన సేవ చెప్పండి."
+        return f"నమస్కారం! {business_name} ను సంప్రదించినందుకు ధన్యవాదాలు.{disc} ఈరోజు నేను మీకు ఎలా సహాయం చేయగలను?"
     if language == "hi-IN":
         disc = " आपकी बुकिंग में मदद के लिए इस कॉल की ट्रांसक्रिप्ट सेव की जा सकती है; किसी इंसान से बात करनी हो तो 'एजेंट' बोलें।" if disclosure_enabled else ""
         if stored_profile_name:
             return (
-                f"नमस्ते! {business_name} में आपका स्वागत है। मैं एक AI असिस्टेंट हूँ।{disc} "
+                f"नमस्ते! {business_name} से संपर्क करने के लिए धन्यवाद।{disc} "
                 f"इस नंबर पर {stored_profile_name} नाम से एक प्रोफ़ाइल मिली है। क्या आप {stored_profile_name} हैं?"
             )
-        return f"नमस्ते! {business_name} में आपका स्वागत है। मैं एक AI असिस्टेंट हूँ।{disc} कृपया अपना नाम और अपनी ज़रूरत बताएं।"
+        return f"नमस्ते! {business_name} से संपर्क करने के लिए धन्यवाद।{disc} आज मैं आपकी क्या मदद कर सकती हूँ?"
     disc = " This call may be transcribed to help with your booking; say 'agent' anytime to reach a person." if disclosure_enabled else ""
     if stored_profile_name:
         return (
-            f"Hello! Welcome to {business_name}. I am an AI assistant.{disc} "
+            f"Hello! Thanks for contacting {business_name}.{disc} "
             f"I found an existing customer profile with the name {stored_profile_name}. Are you {stored_profile_name}?"
         )
-    return f"Hello! Welcome to {business_name}. I am an AI assistant.{disc} May I have your name and what service you need today?"
+    return f"Hello! Thanks for contacting {business_name}.{disc} How can I help you today?"
 
 
 def readback_text(slot_label: str, email: str, name: str, language: str = "en-IN") -> str:

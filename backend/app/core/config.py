@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://aicaller:aicaller_dev_pass@localhost:5432/aicaller"
 
     # Business Ground Truth
-    business_name: str = "Your Business Name"
+    business_name: str = "Ekatha Apps"
     business_timezone: str = "Asia/Kolkata"
     business_hours_mon: str = "09:30-18:30"
     business_hours_tue: str = "09:30-18:30"

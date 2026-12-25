@@ -11,7 +11,7 @@ async def test_english_agent_readback_required_and_books_on_yes(client: AsyncCli
     h = await login_headers(client, "admin@test.com", "AdminPass!123")
     start = (await client.post("/api/chat/start", headers=h, json={"phone": "9876511111"})).json()
     sid = start["session_id"]
-    assert "AI assistant" in start["reply"]
+    assert "Thanks for contacting" in start["reply"]
 
     # Provide name, requirement, and email in one natural sentence
     m1 = (
@@ -49,7 +49,7 @@ async def test_telugu_and_hindi_flows_and_never_invents_prices(client: AsyncClie
 
     # Telugu flow
     te = (await client.post("/api/chat/start", headers=h, json={"phone": "9876522222", "language": "te-IN"})).json()
-    assert "AI అసిస్టెంట్" in te["reply"]
+    assert "నమస్కారం" in te["reply"]
 
     p = (
         await client.post(
@@ -82,7 +82,7 @@ async def test_telugu_and_hindi_flows_and_never_invents_prices(client: AsyncClie
 
     # Hindi flow
     hi = (await client.post("/api/chat/start", headers=h, json={"phone": "9876533333", "language": "hi-IN"})).json()
-    assert "AI असिस्टेंट" in hi["reply"]
+    assert "नमस्ते" in hi["reply"]
     h1 = (
         await client.post(
             "/api/chat/message",

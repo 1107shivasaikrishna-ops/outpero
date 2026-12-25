@@ -23,7 +23,7 @@ async def test_internship_e2e_free_local_demo_flow(client: AsyncClient):
     start1 = (await client.post("/api/chat/start", headers=h, json={"phone": "9876591000"})).json()
     sid1 = start1["session_id"]
     lead_id = start1["lead_id"]
-    assert "AI assistant" in start1["reply"]
+    assert "Thanks for contacting" in start1["reply"]
 
     # 2. Agent collects name, service requirement, and email -> offers real available slots
     m1 = (

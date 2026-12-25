@@ -30,6 +30,7 @@ export function ChatTestPage() {
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [listening, setListening] = useState(false);
   const [voiceNote, setVoiceNote] = useState('');
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const activeSessionRef = useRef<string | null>(null);
   const endedSessionsRef = useRef<Set<string>>(new Set());
@@ -274,10 +275,23 @@ export function ChatTestPage() {
                   m.role === 'caller' ? 'bg-violet-600 text-white' : 'bg-slate-100 text-slate-900'
                 }`}>
                   <div>{m.text}</div>
-                  {m.meta && <div className="text-[11px] opacity-70 mt-1">{m.meta}</div>}
                 </div>
               </div>
             ))
+          )}
+        </div>
+        <div className="px-4 py-1.5 border-t bg-slate-50 flex items-center justify-between text-xs text-slate-500">
+          <button
+            type="button"
+            onClick={() => setShowDiagnostics(!showDiagnostics)}
+            className="hover:text-slate-700 font-medium"
+          >
+            {showDiagnostics ? 'Hide Developer Diagnostics' : 'Show Developer Diagnostics'}
+          </button>
+          {showDiagnostics && (
+            <span className="font-mono text-[11px] truncate ml-3">
+              {[...messages].reverse().find((m) => m.meta)?.meta ?? 'No turns yet'}
+            </span>
           )}
         </div>
         <form onSubmit={send} className="p-3 border-t flex gap-2">
