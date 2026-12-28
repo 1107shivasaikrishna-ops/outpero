@@ -7,10 +7,13 @@ import { BookingsPage } from './pages/BookingsPage';
 import { CalendarPage } from './pages/CalendarPage';
 import { CallsPage } from './pages/CallsPage';
 import { ChatTestPage } from './pages/ChatTestPage';
+import { IntegrationsPage } from './pages/IntegrationsPage';
 import { LeadDetailPage } from './pages/LeadDetailPage';
+import { LeadsPage } from './pages/LeadsPage';
 import { LoginPage } from './pages/LoginPage';
 import { PipelinePage } from './pages/PipelinePage';
 import { PublicBookingPage } from './pages/PublicBookingPage';
+import { SettingsPage } from './pages/SettingsPage';
 import type { User } from './types';
 
 export default function App() {
@@ -69,7 +72,10 @@ export default function App() {
         >
           <Route index element={<PipelinePage />} />
           <Route path="calendar" element={<CalendarPage />} />
+          <Route path="leads" element={<LeadsPage />} />
           <Route path="leads/:id" element={<LeadDetailPage user={user} />} />
+          <Route path="integrations" element={<IntegrationsPage />} />
+          <Route path="settings" element={<SettingsPage user={user} />} />
           <Route path="bookings" element={<BookingsPage />} />
           <Route path="calls" element={<CallsPage />} />
           <Route path="chat-test" element={<ChatTestPage />} />

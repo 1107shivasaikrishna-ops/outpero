@@ -31,9 +31,9 @@ const navItems = [
 ];
 
 const secondaryItems = [
-  { label: 'Leads', to: '/', icon: Users },
-  { label: 'Integrations', to: '/calendar', icon: Plug },
-  { label: 'Settings', to: '/calendar', icon: Settings },
+  { label: 'Leads', to: '/leads', icon: Users },
+  { label: 'Integrations', to: '/integrations', icon: Plug },
+  { label: 'Settings', to: '/settings', icon: Settings },
 ];
 
 export function Layout({ user, onLogout }: Props) {
