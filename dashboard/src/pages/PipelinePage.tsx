@@ -54,6 +54,12 @@ export function PipelinePage() {
         <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">{error}</div>
       )}
 
+      {loading && !data && (
+        <div className="p-8 rounded-xl border border-slate-200 bg-white text-center text-sm text-slate-500">
+          Loading CRM pipeline...
+        </div>
+      )}
+
       {data && (
         <>
           <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">

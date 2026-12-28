@@ -26,6 +26,13 @@ export function setToken(token: string | null): void {
   else localStorage.removeItem(TOKEN_KEY);
 }
 
+const RETRYABLE_STATUSES = new Set([502, 503, 504]);
+const GET_RETRY_DELAYS_MS = [400, 900, 1600];
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = getToken();
   const headers: Record<string, string> = {
@@ -35,11 +42,40 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
-  const resp = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers,
-    credentials: 'include',
-  });
+
+  const method = (init.method ?? 'GET').toUpperCase();
+  const maxAttempts = method === 'GET' ? GET_RETRY_DELAYS_MS.length + 1 : 1;
+
+  let resp: Response | undefined;
+  let lastNetworkError: unknown;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      resp = await fetch(`${API_BASE}${path}`, {
+        ...init,
+        headers,
+        credentials: 'include',
+      });
+      if (!RETRYABLE_STATUSES.has(resp.status) || attempt === maxAttempts - 1) {
+        break;
+      }
+    } catch (err) {
+      lastNetworkError = err;
+      if (attempt === maxAttempts - 1) {
+        throw new Error(
+          'Unable to reach the backend server. Please verify the API is running and try again.'
+        );
+      }
+    }
+    await sleep(GET_RETRY_DELAYS_MS[attempt]);
+  }
+
+  if (!resp) {
+    throw lastNetworkError instanceof Error
+      ? lastNetworkError
+      : new Error('Unable to reach the backend server.');
+  }
+
   if (resp.status === 401 && path !== '/api/auth/login') {
     setToken(null);
     window.dispatchEvent(new Event('auth:unauthorized'));
