@@ -14,6 +14,8 @@ import { LoginPage } from './pages/LoginPage';
 import { PipelinePage } from './pages/PipelinePage';
 import { PublicBookingPage } from './pages/PublicBookingPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { SignupPage } from './pages/SignupPage';
+import { TeamApprovalsPage } from './pages/TeamApprovalsPage';
 import type { User } from './types';
 
 export default function App() {
@@ -50,6 +52,7 @@ export default function App() {
       <BrowserRouter>
         <Routes>
           <Route path="/book" element={<PublicBookingPage />} />
+          <Route path="/signup" element={<SignupPage />} />
           <Route path="*" element={<LoginPage onLogin={setUser} />} />
         </Routes>
       </BrowserRouter>
@@ -76,6 +79,10 @@ export default function App() {
           <Route path="leads/:id" element={<LeadDetailPage user={user} />} />
           <Route path="integrations" element={<IntegrationsPage />} />
           <Route path="settings" element={<SettingsPage user={user} />} />
+          <Route
+            path="team-approvals"
+            element={user.role === 'admin' ? <TeamApprovalsPage /> : <Navigate to="/" replace />}
+          />
           <Route path="bookings" element={<BookingsPage />} />
           <Route path="calls" element={<CallsPage />} />
           <Route path="chat-test" element={<ChatTestPage />} />

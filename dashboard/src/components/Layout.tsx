@@ -11,6 +11,7 @@ import {
   PhoneCall,
   Plug,
   Settings,
+  UserCheck,
   Users,
   X,
 } from 'lucide-react';
@@ -97,6 +98,22 @@ export function Layout({ user, onLogout }: Props) {
             <span className="truncate">{label}</span>
           </NavLink>
         ))}
+        {user.role === 'admin' && (
+          <NavLink
+            to="/team-approvals"
+            onClick={() => setMobileOpen(false)}
+            className={({ isActive }) =>
+              `flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium transition ${
+                isActive
+                  ? 'bg-violet-50 text-violet-700 border border-violet-100'
+                  : 'text-slate-500 hover:bg-slate-50 hover:text-slate-900 border border-transparent'
+              }`
+            }
+          >
+            <UserCheck className="w-4 h-4 shrink-0" />
+            <span className="truncate">Team Approvals</span>
+          </NavLink>
+        )}
       </nav>
 
       <div className="p-3 border-t border-slate-200 bg-slate-50/50">

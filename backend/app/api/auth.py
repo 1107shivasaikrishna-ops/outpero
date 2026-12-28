@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.core.security import (
     check_login_rate_limit,
+    check_signup_rate_limit,
     create_access_token,
     create_refresh_token,
     decode_token,
@@ -17,11 +18,12 @@ from app.core.security import (
     require_admin,
     verify_password,
 )
-from app.db.models import User
+from app.db.models import User, UserRole
 from app.db.session import get_db
 from app.schemas.crm import (
     LoginRequest,
     RefreshRequest,
+    SignupRequest,
     TokenResponse,
     UserCreate,
     UserOut,
@@ -63,10 +65,15 @@ async def login(
 
     result = await db.execute(select(User).where(User.email == payload.email.lower()))
     user = result.scalar_one_or_none()
-    if not user or not user.is_active or not verify_password(payload.password, user.password_hash):
+    if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
+        )
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Waiting for admin approval",
         )
 
     access = create_access_token(user.id, user.role.value)
@@ -133,6 +140,33 @@ async def create_user(
     return UserOut.model_validate(user)
 
 
+@router.post("/signup", response_model=UserOut, status_code=status.HTTP_201_CREATED)
+async def signup(
+    payload: SignupRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> UserOut:
+    client_ip = request.client.host if request.client else "unknown"
+    check_signup_rate_limit(client_ip)
+
+    normalized_email = payload.email.lower()
+    existing = await db.execute(select(User).where(User.email == normalized_email))
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email already exists")
+
+    user = User(
+        email=normalized_email,
+        password_hash=hash_password(payload.password),
+        full_name=payload.full_name.strip(),
+        role=UserRole.staff,
+        is_active=False,
+    )
+    db.add(user)
+    await db.commit()
+    await db.refresh(user)
+    return UserOut.model_validate(user)
+
+
 @router.get("/users", response_model=list[UserOut])
 async def list_users(
     _admin: User = Depends(require_admin),
@@ -140,3 +174,50 @@ async def list_users(
 ) -> list[UserOut]:
     res = await db.execute(select(User).order_by(User.created_at.desc()))
     return [UserOut.model_validate(u) for u in res.scalars().all()]
+
+
+@router.get("/users/pending", response_model=list[UserOut])
+async def list_pending_users(
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> list[UserOut]:
+    res = await db.execute(
+        select(User).where(User.is_active.is_(False)).order_by(User.created_at.desc())
+    )
+    return [UserOut.model_validate(u) for u in res.scalars().all()]
+
+
+@router.post("/users/{user_id}/approve", response_model=UserOut)
+async def approve_user(
+    user_id: uuid.UUID,
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> UserOut:
+    res = await db.execute(select(User).where(User.id == user_id))
+    user = res.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    user.is_active = True
+    await db.commit()
+    await db.refresh(user)
+    return UserOut.model_validate(user)
+
+
+@router.delete("/users/{user_id}/reject", status_code=status.HTTP_204_NO_CONTENT)
+async def reject_user(
+    user_id: uuid.UUID,
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    res = await db.execute(select(User).where(User.id == user_id))
+    user = res.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    if user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot reject an active user",
+        )
+    await db.delete(user)
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

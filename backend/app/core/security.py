@@ -26,22 +26,39 @@ from app.db.session import get_db
 _ph = PasswordHasher()
 _bearer = HTTPBearer(auto_error=False)
 
-# Simple in-memory sliding-window rate limiter for login protection (single-node).
+# Simple in-memory sliding-window rate limiter for login/signup protection (single-node).
 # For multi-replica production deployments, move this counter to Redis.
 _login_attempts: dict[str, deque[float]] = defaultdict(deque)
+_signup_attempts: dict[str, deque[float]] = defaultdict(deque)
 
 
-def check_login_rate_limit(key: str, max_attempts: int = 10, window_seconds: int = 300) -> None:
+def _check_rate_limit(
+    store: dict[str, deque[float]],
+    key: str,
+    max_attempts: int,
+    window_seconds: int,
+    detail: str,
+) -> None:
     now = time.monotonic()
-    bucket = _login_attempts[key]
+    bucket = store[key]
     while bucket and now - bucket[0] > window_seconds:
         bucket.popleft()
     if len(bucket) >= max_attempts:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many login attempts. Please wait a few minutes and try again.",
+            detail=detail,
         )
     bucket.append(now)
+
+
+def check_login_rate_limit(key: str, max_attempts: int = 10, window_seconds: int = 300) -> None:
+    _check_rate_limit(
+        _login_attempts,
+        key,
+        max_attempts,
+        window_seconds,
+        "Too many login attempts. Please wait a few minutes and try again.",
+    )
 
 
 def reset_login_rate_limit(key: str | None = None) -> None:
@@ -49,6 +66,23 @@ def reset_login_rate_limit(key: str | None = None) -> None:
         _login_attempts.clear()
     else:
         _login_attempts.pop(key, None)
+
+
+def check_signup_rate_limit(key: str, max_attempts: int = 5, window_seconds: int = 300) -> None:
+    _check_rate_limit(
+        _signup_attempts,
+        key,
+        max_attempts,
+        window_seconds,
+        "Too many sign-up attempts. Please wait a few minutes and try again.",
+    )
+
+
+def reset_signup_rate_limit(key: str | None = None) -> None:
+    if key is None:
+        _signup_attempts.clear()
+    else:
+        _signup_attempts.pop(key, None)
 
 
 def hash_password(password: str) -> str:

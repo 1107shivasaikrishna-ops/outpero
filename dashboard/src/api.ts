@@ -96,6 +96,16 @@ export const api = {
     setToken(data.access_token);
     return data;
   },
+  signup: (full_name: string, email: string, password: string) =>
+    request<User>('/api/auth/signup', {
+      method: 'POST',
+      body: JSON.stringify({ full_name, email, password }),
+    }),
+  pendingUsers: () => request<User[]>('/api/auth/users/pending'),
+  approveUser: (id: string) =>
+    request<User>(`/api/auth/users/${id}/approve`, { method: 'POST' }),
+  rejectUser: (id: string) =>
+    request<void>(`/api/auth/users/${id}/reject`, { method: 'DELETE' }),
   async logout(): Promise<void> {
     await request('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
     setToken(null);

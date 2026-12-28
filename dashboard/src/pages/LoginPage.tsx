@@ -1,4 +1,5 @@
 import { FormEvent, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { PhoneCall } from 'lucide-react';
 import { api } from '../api';
 import type { User } from '../types';
@@ -74,6 +75,12 @@ export function LoginPage({ onLogin }: Props) {
             {loading ? 'Signing in...' : 'Sign in'}
           </button>
         </form>
+        <p className="mt-5 text-center text-sm text-slate-500">
+          Need an account?{' '}
+          <Link to="/signup" className="text-indigo-600 hover:underline font-medium">
+            Sign up
+          </Link>
+        </p>
       </div>
     </div>
   );
