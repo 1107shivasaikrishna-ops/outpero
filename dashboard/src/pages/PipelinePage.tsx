@@ -8,12 +8,20 @@ export function PipelinePage() {
   const [data, setData] = useState<DashboardSummary | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  const [refreshed, setRefreshed] = useState(false);
 
-  async function load() {
+  async function load(manual = false) {
     setLoading(true);
     setError('');
+    if (manual) setRefreshed(false);
+    const minSpin = manual ? new Promise((r) => setTimeout(r, 350)) : Promise.resolve();
     try {
-      setData(await api.pipeline());
+      const [summary] = await Promise.all([api.pipeline(), minSpin]);
+      setData(summary);
+      if (manual) {
+        setRefreshed(true);
+        setTimeout(() => setRefreshed(false), 2000);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load pipeline');
     } finally {
@@ -41,13 +49,17 @@ export function PipelinePage() {
           <h1 className="text-2xl font-bold text-slate-900">CRM Pipeline</h1>
           <p className="text-sm text-slate-500">Track every inbound caller from New to Won/Lost</p>
         </div>
-        <button
-          onClick={() => void load()}
-          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-sm font-medium"
-        >
-          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
+        <div className="flex items-center gap-3">
+          {refreshed && <span className="text-xs font-medium text-emerald-600">Updated</span>}
+          <button
+            onClick={() => void load(true)}
+            disabled={loading}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 text-sm font-medium"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            {loading ? 'Refreshing...' : 'Refresh'}
+          </button>
+        </div>
       </div>
 
       {error && (
