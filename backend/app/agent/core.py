@@ -1040,7 +1040,10 @@ class AgentEngine:
                     temperature=0.2,
                     max_tokens=180,
                 )
-                return (follow.choices[0].message.content or "").strip(), appointment_obj
+                follow_txt = (follow.choices[0].message.content or "").strip()
+                if follow_txt:
+                    return follow_txt, appointment_obj
+                return None
 
             if choice.content:
                 return choice.content.strip(), None

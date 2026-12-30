@@ -11,12 +11,16 @@
 
 	# Plivo HTTP webhooks & bidirectional 8 kHz WebSocket media stream
 	handle /webhooks/plivo/* {
-		reverse_proxy backend:8000
+		reverse_proxy backend:8000 {
+			header_up X-Real-IP {remote_host}
+		}
 	}
 
 	# Authenticated CRM & booking API
 	handle /api/* {
-		reverse_proxy backend:8000
+		reverse_proxy backend:8000 {
+			header_up X-Real-IP {remote_host}
+		}
 	}
 
 	# Health / readiness probes

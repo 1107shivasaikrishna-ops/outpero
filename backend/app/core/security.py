@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import re
 import time
 import uuid
@@ -84,6 +85,31 @@ def reset_signup_rate_limit(key: str | None = None) -> None:
         _signup_attempts.clear()
     else:
         _signup_attempts.pop(key, None)
+
+
+def get_client_ip(request: Request) -> str:
+    """Extract client IP safely behind Caddy/Render without trusting spoofed leftmost XFF."""
+    peer = request.client.host if request.client else ""
+    is_trusted_proxy = False
+    if peer:
+        try:
+            ip_obj = ipaddress.ip_address(peer)
+            is_trusted_proxy = ip_obj.is_private or ip_obj.is_loopback
+        except ValueError:
+            is_trusted_proxy = False
+
+    if is_trusted_proxy:
+        for hdr in ("CF-Connecting-IP", "True-Client-IP", "X-Real-IP"):
+            val = (request.headers.get(hdr) or "").strip()
+            if val:
+                return val
+        xff = (request.headers.get("X-Forwarded-For") or "").strip()
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if parts:
+                return parts[-1]
+
+    return peer or "unknown"
 
 
 def check_public_rate_limit(key: str, max_attempts: int = 30, window_seconds: int = 60) -> None:

@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import check_public_rate_limit
+from app.core.security import check_public_rate_limit, get_client_ip
 from app.db.models import Service
 from app.db.session import get_db
 from app.schemas.crm import (
@@ -43,7 +43,7 @@ async def public_availability(
     db: AsyncSession = Depends(get_db),
 ) -> list[SlotOption]:
     """Return ONLY open slots — never exposes other customers' booking details."""
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = get_client_ip(request)
     check_public_rate_limit(f"avail:{client_ip}", max_attempts=30, window_seconds=60)
     duration = None
     if service_id:
@@ -71,7 +71,7 @@ async def public_book_appointment(
     db: AsyncSession = Depends(get_db),
 ) -> PublicBookingResponse:
     """Website booking endpoint using the exact same central booking service & Postgres locks."""
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = get_client_ip(request)
     check_public_rate_limit(f"book:{client_ip}", max_attempts=10, window_seconds=60)
     if not payload.consent_confirmed:
         raise HTTPException(
