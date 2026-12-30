@@ -294,3 +294,22 @@ class FollowUp(Base):
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     lead: Mapped[Lead | None] = relationship(back_populates="follow_ups")
+
+
+class AgentSessionRecord(Base):
+    __tablename__ = "agent_sessions"
+
+    session_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    call_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("calls.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    lead_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("leads.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    state_json: Mapped[str] = mapped_column(Text, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )

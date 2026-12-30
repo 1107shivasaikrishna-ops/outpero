@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -8,7 +9,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.llm_client import AGENT_TOOLS, detect_language, get_llm_client_and_model
@@ -19,7 +20,7 @@ from app.agent.prompts import (
     readback_text,
 )
 from app.core.config import get_settings
-from app.db.models import Appointment, Call, CallStatus, Lead, LeadStage, Service
+from app.db.models import AgentSessionRecord, Appointment, Call, CallStatus, Lead, LeadStage, Service
 from app.services.booking_service import (
     SlotConflictError,
     book_appointment_idempotent,
@@ -247,6 +248,11 @@ class AgentTurnResult:
     appointment: Appointment | None
     lead_stage: LeadStage
     latency_ms: int
+    call_id: uuid.UUID | None = None
+    lead_id: uuid.UUID | None = None
+
+
+SESSION_TTL = timedelta(hours=2)
 
 
 class AgentEngine:
@@ -258,8 +264,112 @@ class AgentEngine:
 
     def __init__(self, *, calendar_provider=None, email_provider=None) -> None:
         self._sessions: dict[str, AgentSession] = {}
+        self._session_locks: dict[str, asyncio.Lock] = {}
         self._calendar_provider = calendar_provider
         self._email_provider = email_provider
+
+    def _lock_for(self, session_id: str) -> asyncio.Lock:
+        lock = self._session_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_locks[session_id] = lock
+        return lock
+
+    def _serialize_session(self, s: AgentSession) -> str:
+        return json.dumps(
+            {
+                "session_id": s.session_id,
+                "call_id": str(s.call_id),
+                "lead_id": str(s.lead_id),
+                "phone_e164": s.phone_e164,
+                "language": s.language,
+                "state": s.state,
+                "name": s.name,
+                "stored_profile_name": s.stored_profile_name,
+                "caller_provided_name": s.caller_provided_name,
+                "caller_confirmed_name": s.caller_confirmed_name,
+                "identity_status": s.identity_status,
+                "profile_denied": s.profile_denied,
+                "just_gave_name": s.just_gave_name,
+                "email": s.email,
+                "requirement": s.requirement,
+                "service_id": str(s.service_id) if s.service_id else None,
+                "preferred_date": s.preferred_date.isoformat() if s.preferred_date else None,
+                "offered_slots": [
+                    [st.isoformat(), en.isoformat(), lbl] for st, en, lbl in s.offered_slots
+                ],
+                "selected_slot": (
+                    [s.selected_slot[0].isoformat(), s.selected_slot[1].isoformat(), s.selected_slot[2]]
+                    if s.selected_slot
+                    else None
+                ),
+                "readback_confirmed": s.readback_confirmed,
+                "booking_succeeded": s.booking_succeeded,
+                "stuck_count": s.stuck_count,
+                "handover_triggered": s.handover_triggered,
+                "appointment_id": str(s.appointment_id) if s.appointment_id else None,
+                "booking_attempt_id": s.booking_attempt_id,
+                "history": s.history,
+            }
+        )
+
+    def _deserialize_session(self, raw: str) -> AgentSession:
+        d = json.loads(raw)
+        return AgentSession(
+            session_id=d["session_id"],
+            call_id=uuid.UUID(d["call_id"]),
+            lead_id=uuid.UUID(d["lead_id"]),
+            phone_e164=d["phone_e164"],
+            language=d.get("language", "en-IN"),
+            state=d.get("state", "collect_info"),
+            name=d.get("name"),
+            stored_profile_name=d.get("stored_profile_name"),
+            caller_provided_name=d.get("caller_provided_name"),
+            caller_confirmed_name=d.get("caller_confirmed_name"),
+            identity_status=d.get("identity_status", "unverified"),
+            profile_denied=bool(d.get("profile_denied", False)),
+            just_gave_name=bool(d.get("just_gave_name", False)),
+            email=d.get("email"),
+            requirement=d.get("requirement"),
+            service_id=uuid.UUID(d["service_id"]) if d.get("service_id") else None,
+            preferred_date=date.fromisoformat(d["preferred_date"]) if d.get("preferred_date") else None,
+            offered_slots=[
+                (datetime.fromisoformat(st), datetime.fromisoformat(en), lbl)
+                for st, en, lbl in d.get("offered_slots", [])
+            ],
+            selected_slot=(
+                (
+                    datetime.fromisoformat(d["selected_slot"][0]),
+                    datetime.fromisoformat(d["selected_slot"][1]),
+                    d["selected_slot"][2],
+                )
+                if d.get("selected_slot")
+                else None
+            ),
+            readback_confirmed=bool(d.get("readback_confirmed", False)),
+            booking_succeeded=bool(d.get("booking_succeeded", False)),
+            stuck_count=int(d.get("stuck_count", 0)),
+            handover_triggered=bool(d.get("handover_triggered", False)),
+            appointment_id=uuid.UUID(d["appointment_id"]) if d.get("appointment_id") else None,
+            booking_attempt_id=d.get("booking_attempt_id") or uuid.uuid4().hex,
+            history=list(d.get("history", [])),
+        )
+
+    async def _load_session_record(self, db: AsyncSession, session_id: str) -> AgentSessionRecord | None:
+        q = select(AgentSessionRecord).where(AgentSessionRecord.session_id == session_id)
+        try:
+            if db.get_bind().dialect.name == "postgresql":
+                q = q.with_for_update()
+        except Exception:
+            pass
+        res = await db.execute(q)
+        rec = res.scalar_one_or_none()
+        if not rec:
+            return None
+        exp = rec.expires_at if rec.expires_at.tzinfo else rec.expires_at.replace(tzinfo=UTC)
+        if exp < datetime.now(UTC):
+            return None
+        return rec
 
     def get_session(self, session_id: str) -> AgentSession | None:
         return self._sessions.get(session_id)
@@ -361,16 +471,32 @@ class AgentEngine:
         )
         session.history.append({"role": "assistant", "content": greeting})
         await append_transcript_turn(db, call.id, "agent", greeting, language=chosen_lang, latency_ms=0)
+        db.add(
+            AgentSessionRecord(
+                session_id=session_id,
+                call_id=call.id,
+                lead_id=lead.id,
+                state_json=self._serialize_session(session),
+                version=1,
+                expires_at=datetime.now(UTC) + SESSION_TTL,
+            )
+        )
         await db.commit()
         await db.refresh(lead)
         self._sessions[session_id] = session
         return session, greeting, lead
 
     async def handle_message(self, db: AsyncSession, session_id: str, user_text: str) -> AgentTurnResult:
+        async with self._lock_for(session_id):
+            return await self._handle_message_locked(db, session_id, user_text)
+
+    async def _handle_message_locked(self, db: AsyncSession, session_id: str, user_text: str) -> AgentTurnResult:
         t0 = time.perf_counter()
-        session = self._sessions.get(session_id)
-        if not session:
+        rec = await self._load_session_record(db, session_id)
+        if not rec:
             raise KeyError("Session not found or expired")
+        session = self._deserialize_session(rec.state_json)
+        expected_version = rec.version
         if session.state == "ended":
             raise ValueError("Conversation has already ended. Please start a new session.")
 
@@ -479,8 +605,25 @@ class AgentEngine:
             db, call.id, "agent", reply, language=session.language, latency_ms=latency_ms
         )
         call.summary = self._build_summary(session, lead)
+        upd = await db.execute(
+            update(AgentSessionRecord)
+            .where(
+                AgentSessionRecord.session_id == session_id,
+                AgentSessionRecord.version == expected_version,
+            )
+            .values(
+                state_json=self._serialize_session(session),
+                version=expected_version + 1,
+                expires_at=datetime.now(UTC) + SESSION_TTL,
+                updated_at=datetime.now(UTC),
+            )
+        )
+        if upd.rowcount == 0:
+            await db.rollback()
+            raise RuntimeError("Concurrent session state conflict; please retry.")
         await db.commit()
         await db.refresh(lead)
+        self._sessions[session_id] = session
 
         return AgentTurnResult(
             reply=reply,
@@ -492,35 +635,42 @@ class AgentEngine:
             appointment=appointment_obj,
             lead_stage=lead.stage,
             latency_ms=latency_ms,
+            call_id=session.call_id,
+            lead_id=session.lead_id,
         )
 
     async def end_session(self, db: AsyncSession, session_id: str, duration_seconds: int | None = None) -> Call | None:
-        session = self._sessions.get(session_id)
-        if not session:
-            return None
-        session.state = "ended"
-        call = (await db.execute(select(Call).where(Call.id == session.call_id))).scalar_one_or_none()
-        if not call:
-            return None
-        if call.status == CallStatus.in_progress:
-            call.status = CallStatus.transferred if session.handover_triggered else CallStatus.completed
-        call.ended_at = datetime.now(UTC)
-        if duration_seconds is not None:
-            call.duration_seconds = duration_seconds
-        else:
-            started_utc = call.started_at if call.started_at.tzinfo else call.started_at.replace(tzinfo=UTC)
-            call.duration_seconds = max(1, int((call.ended_at - started_utc).total_seconds()))
-        call.estimated_cost_inr = estimate_call_cost_inr(call.duration_seconds)
-        if not call.outcome:
-            if session.appointment_id:
-                call.outcome = "booked"
-            elif session.handover_triggered:
-                call.outcome = "handover"
+        async with self._lock_for(session_id):
+            rec = await self._load_session_record(db, session_id)
+            if not rec:
+                return None
+            session = self._deserialize_session(rec.state_json)
+            session.state = "ended"
+            call = (await db.execute(select(Call).where(Call.id == session.call_id))).scalar_one_or_none()
+            if not call:
+                return None
+            if call.status == CallStatus.in_progress:
+                call.status = CallStatus.transferred if session.handover_triggered else CallStatus.completed
+            call.ended_at = datetime.now(UTC)
+            if duration_seconds is not None:
+                call.duration_seconds = duration_seconds
             else:
-                call.outcome = "completed"
-        await db.commit()
-        await db.refresh(call)
-        return call
+                started_utc = call.started_at if call.started_at.tzinfo else call.started_at.replace(tzinfo=UTC)
+                call.duration_seconds = max(1, int((call.ended_at - started_utc).total_seconds()))
+            call.estimated_cost_inr = estimate_call_cost_inr(call.duration_seconds)
+            if not call.outcome:
+                if session.appointment_id:
+                    call.outcome = "booked"
+                elif session.handover_triggered:
+                    call.outcome = "handover"
+                else:
+                    call.outcome = "completed"
+            rec.state_json = self._serialize_session(session)
+            rec.version += 1
+            await db.commit()
+            await db.refresh(call)
+            self._sessions[session_id] = session
+            return call
 
     def _is_termination_intent(self, text: str) -> bool:
         if FALSE_TERMINATION_RE.search(text) or CANCEL_RE.search(text):

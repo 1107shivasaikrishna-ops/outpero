@@ -3,13 +3,14 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.security import normalize_phone_e164
 from app.db.models import (
+    AgentSessionRecord,
     Appointment,
     Call,
     CallStatus,
@@ -183,6 +184,9 @@ async def erase_lead_pii(db: AsyncSession, lead: Lead, actor_id: uuid.UUID | Non
     for appt in appts_res.scalars().all():
         appt.attendee_email = "erased@invalid"
 
+    # Remove persisted agent conversation state for this lead
+    await db.execute(delete(AgentSessionRecord).where(AgentSessionRecord.lead_id == lead.id))
+
     await transition_lead_stage(
         db,
         lead,
@@ -210,12 +214,22 @@ async def apply_retention_cleanup(db: AsyncSession) -> dict[str, int]:
         for tx in tx_res.scalars().all():
             await db.delete(tx)
             transcripts_deleted += 1
+    # Delete expired or retention-past agent sessions
+    sess_res = await db.execute(
+        delete(AgentSessionRecord).where(
+            (AgentSessionRecord.expires_at < datetime.now(UTC))
+            | (AgentSessionRecord.updated_at < cutoff)
+        )
+    )
+    sessions_deleted = int(sess_res.rowcount or 0)
+
     await db.commit()
     return {
         "retention_days": settings.data_retention_days,
         "calls_scanned": len(calls),
         "recordings_cleared": recordings_cleared,
         "transcripts_deleted": transcripts_deleted,
+        "sessions_deleted": sessions_deleted,
     }
 
 

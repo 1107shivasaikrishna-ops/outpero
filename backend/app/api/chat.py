@@ -55,12 +55,10 @@ async def send_chat_message(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    session = agent_engine.get_session(payload.session_id)
-    assert session is not None
     return ChatResponse(
-        session_id=session.session_id,
-        call_id=session.call_id,
-        lead_id=session.lead_id,
+        session_id=payload.session_id,
+        call_id=result.call_id,
+        lead_id=result.lead_id,
         reply=result.reply,
         language=result.language,
         state=result.state,
