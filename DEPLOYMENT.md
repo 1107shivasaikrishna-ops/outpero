@@ -30,6 +30,10 @@ Outpero is a **FastAPI (REST + WebSocket) + React/Vite/TypeScript SPA + PostgreS
 | `CORS_ORIGINS` | Your deployed dashboard URL (e.g. `https://outpero-dashboard.onrender.com` or `https://your-app.vercel.app`) — no `*` |
 | `PUBLIC_BASE_URL` | Your deployed backend URL (e.g. `https://outpero-backend.onrender.com`) |
 | `VERIFY_PLIVO_WEBHOOKS` | `true` |
+| `TELEPHONY_PROVIDER` | `plivo` for live calls, or `mock` (outbound calling disabled in production) |
+| `PLIVO_AUTH_ID` / `PLIVO_AUTH_TOKEN` / `PLIVO_FROM_NUMBER` | Required when `TELEPHONY_PROVIDER=plivo` |
+| `SARVAM_API_KEY` | Required for live voice STT/TTS (`saaras:v4`, `bulbul:v4-flash`) |
+| `LLM_PROVIDER` / `LLM_MODEL` / `LLM_BASE_URL` / `LLM_API_KEY` | LLM configuration (`sarvam`, `groq`, or `openai_compat`) |
 | `EMAIL_PROVIDER` | `mock` (free demo) or `resend` (requires `RESEND_API_KEY`, `EMAIL_FROM`) |
 | `GOOGLE_CALENDAR_PROVIDER` | `mock` (free demo) or `google` (requires `GOOGLE_SERVICE_ACCOUNT_JSON` / `GOOGLE_CALENDAR_ID`) |
 

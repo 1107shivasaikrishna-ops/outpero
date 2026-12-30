@@ -6,7 +6,7 @@ services:
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
     dockerBuildArgs:
-      INSTALL_VOICE: "false"
+      INSTALL_VOICE: "true"
     envVars:
       - key: ENVIRONMENT
         value: production
@@ -28,12 +28,42 @@ services:
         sync: false
       - key: PUBLIC_BASE_URL
         sync: false
+      - key: HUMAN_HANDOVER_PHONE
+        sync: false
+      - key: TELEPHONY_PROVIDER
+        value: mock
       - key: VERIFY_PLIVO_WEBHOOKS
         value: "true"
+      - key: PLIVO_AUTH_ID
+        sync: false
+      - key: PLIVO_AUTH_TOKEN
+        sync: false
+      - key: PLIVO_FROM_NUMBER
+        sync: false
+      - key: SARVAM_API_KEY
+        sync: false
+      - key: LLM_PROVIDER
+        value: sarvam
+      - key: LLM_MODEL
+        value: sarvam-105b-conversations
+      - key: LLM_BASE_URL
+        value: https://api.sarvam.ai/v1
+      - key: LLM_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
       - key: EMAIL_PROVIDER
         value: mock
+      - key: EMAIL_FROM
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
       - key: GOOGLE_CALENDAR_PROVIDER
         value: mock
+      - key: GOOGLE_CALENDAR_ID
+        value: primary
+      - key: GOOGLE_SERVICE_ACCOUNT_JSON
+        sync: false
 
   - type: web
     name: outpero-dashboard

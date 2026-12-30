@@ -29,6 +29,22 @@ settings = get_settings()
 configure_logging(settings.log_level)
 logger = logging.getLogger(__name__)
 
+if settings.environment == "production":
+    if settings.telephony_provider != "plivo" or not (settings.plivo_auth_id and settings.plivo_auth_token):
+        logger.warning(
+            "Startup notice: Telephony is not configured for live calls "
+            "(TELEPHONY_PROVIDER=%s); outbound calling is disabled.",
+            settings.telephony_provider,
+        )
+    if not settings.sarvam_api_key:
+        logger.warning("Startup notice: SARVAM_API_KEY is not set; live voice STT/TTS is disabled.")
+    if not (settings.llm_api_key or settings.groq_api_key):
+        logger.warning("Startup notice: No LLM API key set; agent will use deterministic fallback.")
+    if settings.google_calendar_provider != "google":
+        logger.warning("Startup notice: GOOGLE_CALENDAR_PROVIDER=%s; using mock calendar.", settings.google_calendar_provider)
+    if settings.email_provider == "mock":
+        logger.warning("Startup notice: EMAIL_PROVIDER=mock; confirmation emails will not be delivered externally.")
+
 app = FastAPI(
     title=settings.app_name,
     version="1.0.0",

@@ -149,7 +149,12 @@ async def initiate_outbound_call(
             hangup_url=hangup_url,
         )
     except TelephonyError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+        code = (
+            status.HTTP_503_SERVICE_UNAVAILABLE
+            if "disabled in production" in str(exc).lower()
+            else status.HTTP_502_BAD_GATEWAY
+        )
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
 
     call = Call(
         id=call_id,

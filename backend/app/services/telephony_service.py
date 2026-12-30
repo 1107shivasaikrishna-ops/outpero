@@ -106,13 +106,33 @@ class PlivoTelephonyProvider:
             raise TelephonyError(f"Plivo outbound call failed: {exc}") from exc
 
 
+class DisabledProductionTelephonyProvider:
+    """Fails clearly in production when TELEPHONY_PROVIDER is left as mock."""
+
+    async def initiate_outbound_call(
+        self,
+        *,
+        to_phone: str,
+        from_phone: str,
+        answer_url: str,
+        hangup_url: str,
+    ) -> OutboundCallResult:
+        raise TelephonyError(
+            "Outbound calling is disabled in production because TELEPHONY_PROVIDER is set to 'mock'. "
+            "Configure TELEPHONY_PROVIDER=plivo and Plivo credentials to place real calls."
+        )
+
+
 _mock_telephony_singleton = MockTelephonyProvider()
+_disabled_prod_singleton = DisabledProductionTelephonyProvider()
 
 
 def get_telephony_provider(settings: Settings | None = None) -> TelephonyProvider:
     s = settings or get_settings()
     if s.telephony_provider == "plivo":
         return PlivoTelephonyProvider(s)
+    if s.environment == "production":
+        return _disabled_prod_singleton
     return _mock_telephony_singleton
 
 
