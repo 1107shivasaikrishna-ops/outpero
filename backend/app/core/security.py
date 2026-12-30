@@ -30,6 +30,7 @@ _bearer = HTTPBearer(auto_error=False)
 # For multi-replica production deployments, move this counter to Redis.
 _login_attempts: dict[str, deque[float]] = defaultdict(deque)
 _signup_attempts: dict[str, deque[float]] = defaultdict(deque)
+_public_attempts: dict[str, deque[float]] = defaultdict(deque)
 
 
 def _check_rate_limit(
@@ -83,6 +84,23 @@ def reset_signup_rate_limit(key: str | None = None) -> None:
         _signup_attempts.clear()
     else:
         _signup_attempts.pop(key, None)
+
+
+def check_public_rate_limit(key: str, max_attempts: int = 30, window_seconds: int = 60) -> None:
+    _check_rate_limit(
+        _public_attempts,
+        key,
+        max_attempts,
+        window_seconds,
+        "Too many requests. Please slow down and try again shortly.",
+    )
+
+
+def reset_public_rate_limit(key: str | None = None) -> None:
+    if key is None:
+        _public_attempts.clear()
+    else:
+        _public_attempts.pop(key, None)
 
 
 def hash_password(password: str) -> str:

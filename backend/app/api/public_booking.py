@@ -3,10 +3,11 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, date, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.security import check_public_rate_limit
 from app.db.models import Service
 from app.db.session import get_db
 from app.schemas.crm import (
@@ -35,12 +36,15 @@ async def public_list_services(db: AsyncSession = Depends(get_db)) -> list[Servi
 
 @router.get("/availability", response_model=list[SlotOption])
 async def public_availability(
+    request: Request,
     preferred_date: date | None = None,
     service_id: uuid.UUID | None = None,
     limit: int = Query(default=12, ge=1, le=24),
     db: AsyncSession = Depends(get_db),
 ) -> list[SlotOption]:
     """Return ONLY open slots — never exposes other customers' booking details."""
+    client_ip = request.client.host if request.client else "unknown"
+    check_public_rate_limit(f"avail:{client_ip}", max_attempts=30, window_seconds=60)
     duration = None
     if service_id:
         res = await db.execute(select(Service).where(Service.id == service_id, Service.is_active.is_(True)))
@@ -63,9 +67,12 @@ async def public_availability(
 @router.post("/book", response_model=PublicBookingResponse, status_code=status.HTTP_201_CREATED)
 async def public_book_appointment(
     payload: PublicBookingRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> PublicBookingResponse:
     """Website booking endpoint using the exact same central booking service & Postgres locks."""
+    client_ip = request.client.host if request.client else "unknown"
+    check_public_rate_limit(f"book:{client_ip}", max_attempts=10, window_seconds=60)
     if not payload.consent_confirmed:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

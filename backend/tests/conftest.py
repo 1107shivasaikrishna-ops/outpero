@@ -33,7 +33,7 @@ from app.core.config import get_settings  # noqa: E402
 
 get_settings.cache_clear()
 
-from app.core.security import hash_password, reset_login_rate_limit  # noqa: E402
+from app.core.security import hash_password, reset_login_rate_limit, reset_public_rate_limit  # noqa: E402
 from app.db.models import Base, Service, User, UserRole  # noqa: E402
 from app.db.session import get_db  # noqa: E402
 from app.main import app  # noqa: E402
@@ -62,6 +62,7 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
         mail.fail_next_send = None
         mail.send_call_count = 0
         reset_login_rate_limit()
+        reset_public_rate_limit()
 
         # Seed admin, staff, and sample service (price_inr=None -> never invent price)
         admin = User(
