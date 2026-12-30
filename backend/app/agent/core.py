@@ -49,18 +49,46 @@ HUMAN_RE = re.compile(
     r"|इंसान|एजेंट|मैनेजर|बात करनी",
     re.IGNORECASE,
 )
+_WORD_CHARS = r"A-Za-z0-9_\u0900-\u0963\u0966-\u097F\u0C00-\u0C7F"
+_WB_L = rf"(?<![{_WORD_CHARS}])"
+_WB_R = rf"(?![{_WORD_CHARS}])"
+
 YES_RE = re.compile(
-    r"\b(yes|yeah|yep|yup|sure|confirm|confirmed|book it|go ahead|ok book|avunu|haan|han|ji)\b"
-    r"|అవును|సరే|బుక్ చేయండి|నిర్ధారించు"
-    r"|हाँ|हां|जी|बिल्कुल|कन्फर्म|बुक करो|बुक कर दो",
+    rf"{_WB_L}(?:yes|yeah|yep|yup|sure|confirm|confirmed|book it|go ahead|ok book|avunu|haan|han|ji"
+    rf"|అవును|సరే|బుక్ చేయండి|నిర్ధారించు"
+    rf"|हाँ|हां|जी|बिल्कुल|कन्फर्म|बुक करो|बुक कर दो){_WB_R}",
     re.IGNORECASE,
 )
 NO_RE = re.compile(
-    r"\b(no|nope|cancel|change|wrong|nahi|ledu|vaddu|different time)\b"
-    r"|కాదు|లేదు|వద్దు|మార్చు"
-    r"|नहीं|ना|गलत|बदल",
+    rf"{_WB_L}(?:no|nope|cancel|change|wrong|nahi|ledu|vaddu|different time"
+    rf"|కాదు|లేదు|వద్దు|మార్చు"
+    rf"|नहीं|ना|गलत|बदल){_WB_R}",
     re.IGNORECASE,
 )
+UNSURE_OR_NEGATION_RE = re.compile(
+    rf"{_WB_L}(?:not|no|nope|don't|do not|didn't|did not|won't|will not|can't|cannot|never|"
+    rf"unsure|maybe|perhaps|probably|might|think|hold on|wait|but|however|except|unless|if|"
+    rf"shayad|kani|aithe|emo|mat|"
+    rf"ఏమో|తెలియదు|కానీ|అయితే|"
+    rf"शायद|पता नहीं|लेकिन|मगर|अगर|मत){_WB_R}",
+    re.IGNORECASE,
+)
+
+
+def is_clear_yes(text: str) -> bool:
+    """Return True only for an unambiguous, unnegated, unconditional yes."""
+    if not text or not text.strip():
+        return False
+    if NO_RE.search(text) or UNSURE_OR_NEGATION_RE.search(text):
+        return False
+    return bool(YES_RE.search(text))
+
+
+def is_clear_no(text: str) -> bool:
+    """Return True for a clear negative response without matching inside longer words."""
+    if not text or not text.strip():
+        return False
+    return bool(NO_RE.search(text))
 PRICE_RE = re.compile(
     r"\b(price|cost|fee|fees|charge|charges|rate|how much|kitna|entha)\b|ధర|ఎంత|ఫీజు|कीमत|कितना|फीस",
     re.IGNORECASE,
@@ -158,6 +186,8 @@ NAME_RE = re.compile(
 NAME_STOPWORDS = {
     "and", "need", "want", "looking", "for", "my", "email", "booking", "book",
     "to", "here", "calling", "from", "the", "a", "an", "i",
+    "not", "sure", "unsure", "maybe", "perhaps", "sorry", "busy", "fine", "good",
+    "done", "finished", "ready", "confirmed", "confirm",
     "నాకు", "నా", "కావాలి", "ఈమెయిల్", "मुझे", "मेरा", "चाहिए", "ईमेल",
 }
 SLOT_CHOICE_RE = re.compile(r"\b([1-3]|first|second|third|one|two|three)\b", re.IGNORECASE)
@@ -354,10 +384,10 @@ class AgentEngine:
                     reply = await self._handle_identity_confirmation(db, session, lead, call, services, text)
                 # Handle confirmation state strictly in code
                 elif session.state == "await_readback_yes":
-                    if YES_RE.search(text) and not NO_RE.search(text):
+                    if is_clear_yes(text):
                         session.readback_confirmed = True
                         reply, appointment_obj = await self._execute_booking(db, session, lead, call)
-                    elif NO_RE.search(text):
+                    elif is_clear_no(text):
                         session.readback_confirmed = False
                         session.selected_slot = None
                         session.state = "offer_slots" if session.offered_slots else "collect_info"
@@ -575,7 +605,7 @@ class AgentEngine:
         )
 
     def _handle_new_booking_confirm(self, session: AgentSession, text: str) -> str:
-        if YES_RE.search(text) and not NO_RE.search(text):
+        if is_clear_yes(text):
             session.state = "collect_info"
             session.requirement = None
             session.service_id = None
@@ -660,7 +690,7 @@ class AgentEngine:
         services: list[Service],
         text: str,
     ) -> str:
-        if YES_RE.search(text) and not NO_RE.search(text):
+        if is_clear_yes(text):
             session.caller_provided_name = session.stored_profile_name
             session.caller_confirmed_name = session.stored_profile_name
             session.name = session.stored_profile_name
@@ -672,7 +702,7 @@ class AgentEngine:
                 return f"धन्यवाद {session.name}! आपको कौन-सी सेवा या अपॉइंटमेंट चाहिए?"
             return f"Thank you, {session.name}! What service or requirement can I help you book today?"
 
-        if NO_RE.search(text):
+        if is_clear_no(text):
             session.identity_status = "denied"
             session.profile_denied = True
             session.stored_profile_name = None
