@@ -130,8 +130,12 @@ async def test_identity_and_new_booking_confirm_reject_unsure(db_session: AsyncS
 
     # Unsure should NOT confirm identity
     await engine.handle_message(db_session, session.session_id, "I am not sure")
-    assert session.identity_status != "confirmed"
+    s_cur = engine.get_session(session.session_id)
+    assert s_cur is not None
+    assert s_cur.identity_status != "confirmed"
 
     # Clear yes confirms identity
     await engine.handle_message(db_session, session.session_id, "Yes")
-    assert session.identity_status == "confirmed"
+    s_cur = engine.get_session(session.session_id)
+    assert s_cur is not None
+    assert s_cur.identity_status == "confirmed"

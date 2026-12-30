@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -12,23 +11,57 @@ from datetime import UTC, date, datetime, timedelta
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.booking_flow import execute_booking_flow, handle_date_time_query_flow
+from app.agent.date_parser import parse_date_time_query
 from app.agent.llm_client import AGENT_TOOLS, detect_language, get_llm_client_and_model
+from app.agent.patterns import (
+    ACK_RE,
+    CANCEL_RE,
+    EMAIL_RE,
+    EMAIL_RESEND_RE,
+    EMAIL_STATUS_Q_RE,
+    EXISTING_BOOKING_Q_RE,
+    FALSE_TERMINATION_RE,
+    GOODBYE_RE,
+    GREETING_ONLY_RE,
+    GREETING_WORDS,
+    HOURS_RE,
+    IDENTITY_QUESTION_RE,
+    NAME_RE,
+    NAME_STOPWORDS,
+    NEW_BOOKING_RE,
+    PRICE_RE,
+    SERVICES_RE,
+    SLOT_CHOICE_RE,
+    THANKS_RE,
+    WHY_INFO_Q_RE,
+    WORD_TO_IDX,
+    is_clear_no,
+    is_clear_yes,
+    is_human_handover_request,
+)
 from app.agent.prompts import (
     build_system_prompt,
     greeting_text,
     handover_text,
     readback_text,
 )
+from app.agent.replies import (
+    ask_missing_field,
+    calendar_unavailable_reply,
+    cancel_or_reschedule_reply,
+    grounded_price_reply,
+    localized_retry_after_no,
+    no_slots_reply,
+)
 from app.core.config import get_settings
 from app.db.models import AgentSessionRecord, Appointment, Call, CallStatus, Lead, LeadStage, Service
 from app.services.booking_service import (
-    SlotConflictError,
     book_appointment_idempotent,
     find_available_slots,
 )
 from app.services.business_config import (
     format_hours_summary,
-    get_business_tz,
     load_active_services,
     services_ground_truth_text,
 )
@@ -42,169 +75,6 @@ from app.services.crm_service import (
 )
 
 logger = logging.getLogger(__name__)
-
-EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
-HUMAN_RE = re.compile(
-    r"\b(?:talk|speak|connect|transfer|hand\s*over|handover|put\s+me\s+through|pass\s+me|get\s+me|want|need)\b"
-    r".*\b(?:human|real\s+person|live\s+agent|human\s+agent|representative|manager|staff|operator|someone|receptionist)\b"
-    r"|^\s*(?:human|real\s+person|live\s+agent|representative|operator|customer\s+care|transfer\s+me|handover)\s*(?:please|now)?[!.\s]*$"
-    r"|(?:మనిషి|ఏజెంట్|మేనేజర్|సిబ్బంది|రిప్రెజెంటేటివ్).*(?:మాట్లాడాలి|కలపండి|కావాలి|ఇవ్వండి)"
-    r"|కస్టమర్ కేర్"
-    r"|(?:इंसान|एजेंट|मैनेजर|स्टाफ|असली\s*व्यक्ति).*(?:बात\s*करनी|बात\s*करा|कनेक्ट|ट्रांसफर|मिला|चाहिए)"
-    r"|कस्टमर\s*केयर",
-    re.IGNORECASE,
-)
-
-
-def is_human_handover_request(text: str) -> bool:
-    """Return True only when the caller is genuinely requesting a human/staff handover."""
-    if not text or not text.strip():
-        return False
-    return bool(HUMAN_RE.search(text))
-_WORD_CHARS = r"A-Za-z0-9_\u0900-\u0963\u0966-\u097F\u0C00-\u0C7F"
-_WB_L = rf"(?<![{_WORD_CHARS}])"
-_WB_R = rf"(?![{_WORD_CHARS}])"
-
-YES_RE = re.compile(
-    rf"{_WB_L}(?:yes|yeah|yep|yup|sure|confirm|confirmed|book it|go ahead|ok book|avunu|haan|han|ji"
-    rf"|అవును|సరే|బుక్ చేయండి|నిర్ధారించు"
-    rf"|हाँ|हां|जी|बिल्कुल|कन्फर्म|बुक करो|बुक कर दो){_WB_R}",
-    re.IGNORECASE,
-)
-NO_RE = re.compile(
-    rf"{_WB_L}(?:no|nope|cancel|change|wrong|nahi|ledu|vaddu|different time"
-    rf"|కాదు|లేదు|వద్దు|మార్చు"
-    rf"|नहीं|ना|गलत|बदल){_WB_R}",
-    re.IGNORECASE,
-)
-UNSURE_OR_NEGATION_RE = re.compile(
-    rf"{_WB_L}(?:not|no|nope|don't|do not|didn't|did not|won't|will not|can't|cannot|never|"
-    rf"unsure|maybe|perhaps|probably|might|think|hold on|wait|but|however|except|unless|if|"
-    rf"shayad|kani|aithe|emo|mat|"
-    rf"ఏమో|తెలియదు|కానీ|అయితే|"
-    rf"शायद|पता नहीं|लेकिन|मगर|अगर|मत){_WB_R}",
-    re.IGNORECASE,
-)
-
-
-def is_clear_yes(text: str) -> bool:
-    """Return True only for an unambiguous, unnegated, unconditional yes."""
-    if not text or not text.strip():
-        return False
-    if NO_RE.search(text) or UNSURE_OR_NEGATION_RE.search(text):
-        return False
-    return bool(YES_RE.search(text))
-
-
-def is_clear_no(text: str) -> bool:
-    """Return True for a clear negative response without matching inside longer words."""
-    if not text or not text.strip():
-        return False
-    return bool(NO_RE.search(text))
-PRICE_RE = re.compile(
-    r"\b(price|cost|fee|fees|charge|charges|rate|how much|kitna|entha)\b|ధర|ఎంత|ఫీజు|कीमत|कितना|फीस",
-    re.IGNORECASE,
-)
-IDENTITY_QUESTION_RE = re.compile(
-    r"\b(did i (?:tell|say|give)(?: you)? my name|how (?:do|did) you know my name|who am i|what is my name|what's my name)\b"
-    r"|నా పేరు.*చెప్పానా|मेरा नाम.*बताया",
-    re.IGNORECASE,
-)
-HOURS_RE = re.compile(
-    r"\b(hours|timing|timings|open|opening|close|closing|schedule|working days|weekend)\b"
-    r"|సమయం|ఎప్పుడు తెరిచి|समय|कब खुलता",
-    re.IGNORECASE,
-)
-SERVICES_RE = re.compile(
-    r"\b(what services|which services|services do you|what do you offer|help with)\b"
-    r"|ఏ సేవలు|कौन सी सेवा",
-    re.IGNORECASE,
-)
-CANCEL_RE = re.compile(
-    r"\b(cancel|reschedule|postpone|change appointment|change my booking)\b"
-    r"|రద్దు|మార్చాలి|रद्द|बदलना",
-    re.IGNORECASE,
-)
-GREETING_ONLY_RE = re.compile(
-    r"^(hi|hello|hey|hii|good morning|good afternoon|good evening|namaste|namaskaram|నమస్కారం|नमस्ते)[!.\s]*$",
-    re.IGNORECASE,
-)
-ACK_RE = re.compile(
-    r"^(ok|okay|k|kk|great|cool|awesome|nice|fine|sure|got it|alright|sounds good|perfect|సరే|ठीक है)[!.\s]*$",
-    re.IGNORECASE,
-)
-THANKS_RE = re.compile(
-    r"\b(thanks|thank you|thankyou|thx|tysm|appreciate it)\b|ధన్యవాదాలు|థాంక్స్|धन्यवाद|शुक्रिया",
-    re.IGNORECASE,
-)
-GOODBYE_RE = re.compile(
-    r"^(?:thank you[, ]+goodbye|thanks[, ]+bye|ok[, ]+bye|bye(?:\s*bye)?|goodbye|good\s*bye|"
-    r"end\s+(?:this\s+)?(?:conversation|call)|stop(?:\s+conversation)?|that'?s\s+all|"
-    r"i(?:\s+am|'m)\s+done|done|finished|finish|exit|no\s+more\s+help|"
-    r"no\s+thanks|no\s+thank\s+you|"
-    r"బై|అయిపోయింది|ఇంకేం\s+లేదు|अलविदा|बाय|हो\s+गया)[!.\s]*$",
-    re.IGNORECASE,
-)
-FALSE_TERMINATION_RE = re.compile(
-    r"\b(don't want to|do not want to|not yet|can i|how do i|before|after booking|not the call)\b|\?",
-    re.IGNORECASE,
-)
-EMAIL_STATUS_Q_RE = re.compile(
-    r"\b(when\s+(?:do|will)\s+i\s+(?:get|receive)\s+(?:my\s+)?(?:e?mail|confirmation)|"
-    r"did\s+you\s+send\s+(?:my\s+)?(?:e?mail|confirmation)|"
-    r"haven'?t\s+received\s+(?:my\s+)?(?:e?mail|confirmation)|"
-    r"(?:e?mail|confirmation)\s+(?:hasn'?t|has\s+not|didn'?t)\s+arrived|"
-    r"check\s+my\s+booking\s+e?mail)\b",
-    re.IGNORECASE,
-)
-EMAIL_RESEND_RE = re.compile(
-    r"\b(resend|send\s+(?:my\s+)?(?:e?mail|confirmation)\s+again|try\s+sending\s+(?:it\s+)?again|"
-    r"retry\s+(?:the\s+)?e?mail)\b",
-    re.IGNORECASE,
-)
-NEW_BOOKING_RE = re.compile(
-    r"\b(book another|another appointment|second appointment|another service|new booking|schedule another|one more appointment|book one more)\b",
-    re.IGNORECASE,
-)
-EXISTING_BOOKING_Q_RE = re.compile(
-    r"\b(when is my appointment|my booking|appointment details|what did i book|which slot|what time is my)\b",
-    re.IGNORECASE,
-)
-WHY_INFO_Q_RE = re.compile(
-    r"\bwhy\b.*\b(email|e-mail|mail|phone|number|name)\b",
-    re.IGNORECASE,
-)
-WEEKDAY_MAP = {
-    "monday": 0, "mon": 0,
-    "tuesday": 1, "tue": 1,
-    "wednesday": 2, "wed": 2,
-    "thursday": 3, "thu": 3,
-    "friday": 4, "fri": 4,
-    "saturday": 5, "sat": 5,
-    "sunday": 6, "sun": 6,
-}
-TIME_QUERY_RE = re.compile(
-    r"(?:\b(?:at|around|by|for)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b|\b(\d{1,2}):(\d{2})\s*(am|pm)?\b|\b(\d{1,2})\s*(am|pm)\b)",
-    re.IGNORECASE,
-)
-PART_OF_DAY_RE = re.compile(r"\b(morning|afternoon|evening)\b", re.IGNORECASE)
-EARLIER_RE = re.compile(r"\b(earlier|sooner|earliest)\b", re.IGNORECASE)
-GREETING_WORDS = {"hi", "hello", "hey", "hii", "namaste", "namaskaram", "ok", "okay", "yes", "no", "test"}
-DATE_ISO_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
-NAME_RE = re.compile(
-    r"(?:my name is|i am|i'm|this is|call me|నా పేరు|मेरा नाम)\s+([A-Za-z\u0900-\u097F\u0C00-\u0C7F]+(?:\s+[A-Za-z\u0900-\u097F\u0C00-\u0C7F]+){0,2})",
-    re.IGNORECASE,
-)
-NAME_STOPWORDS = {
-    "and", "need", "want", "looking", "for", "my", "email", "booking", "book",
-    "to", "here", "calling", "from", "the", "a", "an", "i",
-    "not", "sure", "unsure", "maybe", "perhaps", "sorry", "busy", "fine", "good",
-    "done", "finished", "ready", "confirmed", "confirm",
-    "నాకు", "నా", "కావాలి", "ఈమెయిల్", "मुझे", "मेरा", "चाहिए", "ईमेल",
-}
-SLOT_CHOICE_RE = re.compile(r"\b([1-3]|first|second|third|one|two|three)\b", re.IGNORECASE)
-
-WORD_TO_IDX = {"first": 1, "one": 1, "1": 1, "second": 2, "two": 2, "2": 2, "third": 3, "three": 3, "3": 3}
 
 
 @dataclass
@@ -919,11 +789,7 @@ class AgentEngine:
         return f"We currently offer: {names}. {self._next_prompt_suffix(session)}"
 
     def _cancel_or_reschedule_reply(self, language: str) -> str:
-        if language == "te-IN":
-            return "అపాయింట్‌మెంట్ రద్దు లేదా మార్పు కోసం నేను మిమ్మల్ని మా టీమ్‌కు కలుపుతాను లేదా కొత్త స్లాట్ బుక్ చేయగలను. ఏజెంట్‌తో మాట్లాడాలా?"
-        if language == "hi-IN":
-            return "अपॉइंटमेंट रद्द या बदलने के लिए मैं आपको हमारी टीम से जोड़ सकती हूँ या नया स्लॉट बुक कर सकती हूँ। क्या आप एजेंट से बात करना चाहेंगे?"
-        return "To cancel or reschedule an existing appointment, I can connect you to our team or help you book a new slot. Would you like me to transfer you to an agent?"
+        return cancel_or_reschedule_reply(language)
 
     def _greeting_follow_up(self, session: AgentSession) -> str:
         if session.identity_status == "awaiting_confirm" and session.stored_profile_name:
@@ -940,63 +806,12 @@ class AgentEngine:
         return "Would you like me to check available appointment slots?"
 
     def _grounded_price_reply(self, services: list[Service], language: str) -> str:
-        priced = [s for s in services if s.price_inr is not None]
-        if priced:
-            items = ", ".join(f"{s.name}: ₹{float(s.price_inr):.0f}" for s in priced[:4])
-            if language == "te-IN":
-                return f"మా సేవల ధరలు: {items}. మీరు అపాయింట్‌మెంట్ బుక్ చేయాలనుకుంటున్నారా?"
-            if language == "hi-IN":
-                return f"हमारी सेवाओं की कीमत: {items}। क्या आप अपॉइंटमेंट बुक करना चाहेंगे?"
-            return f"Our listed prices are: {items}. Would you like to book a slot?"
-        if language == "te-IN":
-            return "ఖచ్చితమైన ధరను మా టీమ్ మీ అవసరాన్ని బట్టి నిర్ధారిస్తుంది — నేను ధర ఊహించి చెప్పను. నేను మీకు కన్సల్టేషన్ స్లాట్ బుక్ చేయమంటారా?"
-        if language == "hi-IN":
-            return "सटीक कीमत हमारी टीम आपकी ज़रूरत देखकर कन्फर्म करेगी — मैं अंदाज़ा नहीं लगा सकती। क्या मैं आपके लिए एक स्लॉट बुक कर दूँ?"
-        return "Our team will confirm the exact pricing based on your requirement — I can't quote unverified prices. Would you like to book a consultation slot?"
+        return grounded_price_reply(services, language)
 
     def _parse_date_time_query(
         self, text: str, tz_name: str
     ) -> tuple[date | None, tuple[int, int] | None, str | None, bool]:
-        """Parse natural date, time, part-of-day, or earlier-slot requests in business timezone."""
-        low = text.lower()
-        today_local = datetime.now(UTC).astimezone(get_business_tz()).date()
-        req_date: date | None = None
-
-        if m := DATE_ISO_RE.search(text):
-            try:
-                req_date = date.fromisoformat(m.group(1))
-            except ValueError:
-                req_date = None
-        elif "tomorrow" in low or "రేపు" in text or "कल" in text:
-            req_date = today_local + timedelta(days=1)
-        elif "today" in low or "ఈరోజు" in text or "आज" in text:
-            req_date = today_local
-        else:
-            for name, wd in WEEKDAY_MAP.items():
-                if re.search(rf"\b{name}\b", low):
-                    delta = (wd - today_local.weekday()) % 7
-                    req_date = today_local + timedelta(days=delta)
-                    break
-
-        req_time: tuple[int, int] | None = None
-        if tm := TIME_QUERY_RE.search(low):
-            h_str = tm.group(1) or tm.group(4) or tm.group(7)
-            m_str = tm.group(2) or tm.group(5) or "0"
-            ampm = (tm.group(3) or tm.group(6) or tm.group(8) or "").lower()
-            hour = int(h_str)
-            minute = int(m_str)
-            if 0 <= hour <= 23 and 0 <= minute < 60:
-                if ampm == "pm" and hour < 12:
-                    hour += 12
-                elif ampm == "am" and hour == 12:
-                    hour = 0
-                elif not ampm and 1 <= hour <= 7:
-                    hour += 12
-                req_time = (hour, minute)
-
-        part_of_day = pm.group(1).lower() if (pm := PART_OF_DAY_RE.search(low)) else None
-        wants_earlier = bool(EARLIER_RE.search(low))
-        return req_date, req_time, part_of_day, wants_earlier
+        return parse_date_time_query(text, tz_name)
 
     async def _handle_date_time_query(
         self,
@@ -1010,111 +825,18 @@ class AgentEngine:
         part_of_day: str | None,
         wants_earlier: bool,
     ) -> str:
-        """Check real calendar availability for natural date/time requests without losing customer info."""
-        tz = get_business_tz()
-        target_date = req_date or session.preferred_date
-        duration = None
-        if session.service_id:
-            svc = next((s for s in services if s.id == session.service_id), None)
-            if svc:
-                duration = svc.duration_minutes
-
-        try:
-            slots = await find_available_slots(
-                db,
-                preferred_date=target_date,
-                duration_minutes=duration,
-                limit=12,
-                calendar=self._calendar_provider,
-            )
-            if target_date:
-                day_slots = [s for s in slots if s[0].astimezone(tz).date() == target_date]
-            else:
-                day_slots = slots
-            fallback_slots = slots[:3] if slots else await find_available_slots(
-                db, preferred_date=None, duration_minutes=duration, limit=3, calendar=self._calendar_provider
-            )
-        except CalendarError as exc:
-            logger.warning("Calendar check failed during date/time query: %s", exc)
-            await create_follow_up(
-                db,
-                reason="calendar_failed",
-                lead_id=lead.id,
-                call_id=call.id,
-                notes=f"Live availability check failed: {exc}",
-            )
-            return self._calendar_unavailable_reply(session.language)
-
-        if req_date:
-            session.preferred_date = req_date
-
-        # 1. Exact time check (e.g. "Is Saturday at 10:30 available?" / "Why not Saturday at 10:30?" / "11 AM")
-        if req_time is not None:
-            pool = day_slots if target_date else slots
-            matched = [
-                s for s in pool
-                if (s[0].astimezone(tz).hour, s[0].astimezone(tz).minute) == req_time
-            ]
-            if matched:
-                others = [s for s in (day_slots or fallback_slots) if s != matched[0]][:2]
-                session.offered_slots = [matched[0], *others]
-                session.state = "offer_slots"
-                session.stuck_count = 0
-                options = " ".join(f"{i+1}) {lbl}." for i, (_, _, lbl) in enumerate(session.offered_slots))
-                return f"Yes, {matched[0][2]} is available! Reply 1 to select it, or pick another option: {options}"
-
-            alternatives = (day_slots or fallback_slots)[:3]
-            if not alternatives:
-                return self._no_slots_reply(session.language)
-            session.offered_slots = alternatives
-            session.state = "offer_slots"
-            session.stuck_count = 0
-            req_t_str = f"{req_time[0]:02d}:{req_time[1]:02d}"
-            day_str = target_date.strftime("%a %d %b") if target_date else "that day"
-            options = " ".join(f"{i+1}) {lbl}." for i, (_, _, lbl) in enumerate(alternatives))
-            return (
-                f"Sorry, {day_str} at {req_t_str} IST is not available (it is either already booked or outside available hours). "
-                f"Here are the nearest available slots: {options} Please say 1, 2, or 3."
-            )
-
-        # 2. Part-of-day check (morning / afternoon / evening)
-        if part_of_day:
-            pool = day_slots if target_date else slots
-            if part_of_day == "morning":
-                filtered = [s for s in pool if s[0].astimezone(tz).hour < 12]
-            elif part_of_day == "afternoon":
-                filtered = [s for s in pool if 12 <= s[0].astimezone(tz).hour < 17]
-            else:
-                filtered = [s for s in pool if s[0].astimezone(tz).hour >= 17]
-            chosen = filtered[:3]
-            if chosen:
-                session.offered_slots = chosen
-                session.state = "offer_slots"
-                session.stuck_count = 0
-                options = " ".join(f"{i+1}) {lbl}." for i, (_, _, lbl) in enumerate(chosen))
-                return f"Here are our available {part_of_day} slots: {options} Please say 1, 2, or 3."
-            alternatives = (day_slots or fallback_slots)[:3]
-            if not alternatives:
-                return self._no_slots_reply(session.language)
-            session.offered_slots = alternatives
-            session.state = "offer_slots"
-            session.stuck_count = 0
-            options = " ".join(f"{i+1}) {lbl}." for i, (_, _, lbl) in enumerate(alternatives))
-            return f"We don't have any {part_of_day} openings for that day, but these slots are available: {options} Please say 1, 2, or 3."
-
-        # 3. Earlier slot or specific date query
-        chosen = (day_slots or fallback_slots)[:3]
-        if not chosen:
-            return self._no_slots_reply(session.language)
-        session.offered_slots = chosen
-        session.state = "offer_slots"
-        session.stuck_count = 0
-        options = " ".join(f"{i+1}) {lbl}." for i, (_, _, lbl) in enumerate(chosen))
-        if target_date and not day_slots:
-            return f"We don't have openings on {target_date.strftime('%a %d %b')}. Here are our earliest available slots: {options} Please say 1, 2, or 3."
-        if wants_earlier:
-            return f"Here are our earliest available slots: {options} Please say 1, 2, or 3."
-        return f"Here are the available slots: {options} Please say 1, 2, or 3."
+        return await handle_date_time_query_flow(
+            db,
+            session,
+            lead,
+            call,
+            services,
+            req_date,
+            req_time,
+            part_of_day,
+            wants_earlier,
+            calendar_provider=self._calendar_provider,
+        )
 
     async def _deterministic_turn(
         self,
@@ -1329,38 +1051,14 @@ class AgentEngine:
     async def _execute_booking(
         self, db: AsyncSession, session: AgentSession, lead: Lead, call: Call
     ) -> tuple[str, Appointment | None]:
-        if not session.selected_slot or not session.email or not session.readback_confirmed:
-            return "I need to read back your date, time, and email and hear a 'yes' before booking.", None
-        start_utc, end_utc, label = session.selected_slot
-        try:
-            outcome = await book_appointment_idempotent(
-                db,
-                lead=lead,
-                starts_at=start_utc,
-                ends_at=end_utc,
-                attendee_email=session.email,
-                service_id=session.service_id,
-                call_id=call.id,
-                booking_attempt_id=session.booking_attempt_id,
-                confirmed_by_caller=True,
-                changed_by_type="agent",
-                calendar=self._calendar_provider,
-                email_provider=self._email_provider,
-            )
-            session.state = "booked"
-            session.booking_succeeded = True
-            session.offered_slots = []
-            session.appointment_id = outcome.appointment.id
-            call.outcome = "booked" if outcome.calendar_ok else "booked_with_sync_error"
-            return outcome.user_message, outcome.appointment
-        except SlotConflictError:
-            session.state = "offer_slots"
-            session.selected_slot = None
-            session.readback_confirmed = False
-            session.offered_slots = await find_available_slots(
-                db, preferred_date=session.preferred_date, limit=3, calendar=self._calendar_provider
-            )
-            return f"Sorry, {label} was just taken. Please pick another available slot.", None
+        return await execute_booking_flow(
+            db,
+            session,
+            lead,
+            call,
+            calendar_provider=self._calendar_provider,
+            email_provider=self._email_provider,
+        )
 
     async def _trigger_handover(
         self, db: AsyncSession, session: AgentSession, lead: Lead, call: Call, *, reason: str
@@ -1403,44 +1101,16 @@ class AgentEngine:
         return readback_text(session.selected_slot[2], session.email, session.name, session.language)
 
     def _ask_missing_field(self, session: AgentSession, field_name: str) -> str:
-        if session.language == "te-IN":
-            return {
-                "name": "దయచేసి మీ పూర్తి పేరు చెప్పగలరా?",
-                "requirement": "మీకు ఏ సేవ లేదా అపాయింట్‌మెంట్ కావాలి?",
-                "email": "నిర్ధారణ కోసం మీ ఈమెయిల్ చిరునామా చెప్పగలరా?",
-            }[field_name]
-        if session.language == "hi-IN":
-            return {
-                "name": "कृपया अपना पूरा नाम बताएं?",
-                "requirement": "आपको कौन-सी सेवा या अपॉइंटमेंट चाहिए?",
-                "email": "कन्फर्मेशन भेजने के लिए कृपया अपना ईमेल पता बताएं।",
-            }[field_name]
-        return {
-            "name": "May I have your full name, please?",
-            "requirement": "What service or requirement can I help you book today?",
-            "email": "What email address should I send the confirmation to?",
-        }[field_name]
+        return ask_missing_field(session.language, field_name)
 
     def _localized_retry_after_no(self, session: AgentSession) -> str:
-        if session.language == "te-IN":
-            return "సరే, నేను బుక్ చేయలేదు. మీకు వేరే స్లాట్ లేదా వేరే ఈమెయిల్ కావాలంటే చెప్పండి."
-        if session.language == "hi-IN":
-            return "ठीक है, मैंने बुक नहीं किया। आप कोई दूसरा स्लॉट या ईमेल बताना चाहें तो बताएं।"
-        return "Okay, I did not book it. Would you like to pick a different slot or update your email?"
+        return localized_retry_after_no(session.language)
 
     def _calendar_unavailable_reply(self, language: str) -> str:
-        if language == "te-IN":
-            return "ప్రస్తుతం లైవ్ క్యాలెండర్ అందుబాటులో లేదు. నేను మీ వివరాలు నమోదు చేశాను, మా టీమ్ త్వరలో కాల్ చేసి నిర్ధారిస్తుంది."
-        if language == "hi-IN":
-            return "अभी लाइव कैलेंडर उपलब्ध नहीं है। मैंने आपकी जानकारी सेव कर ली है, हमारी टीम जल्द ही कॉल करके कन्फर्म करेगी।"
-        return "I can't check our live calendar right now. I've logged your details and our team will call you shortly to confirm a slot."
+        return calendar_unavailable_reply(language)
 
     def _no_slots_reply(self, language: str) -> str:
-        if language == "te-IN":
-            return "ఆ తేదీలో ఖాళీ స్లాట్లు లేవు. దయచేసి వేరే రోజు చెప్పగలరా?"
-        if language == "hi-IN":
-            return "उस तारीख को कोई स्लॉट खाली नहीं है। कृपया कोई और दिन बताएं?"
-        return "No slots are available for that date. Could you try another day?"
+        return no_slots_reply(language)
 
     def _build_summary(self, session: AgentSession, lead: Lead) -> str:
         parts = [
