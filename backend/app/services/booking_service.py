@@ -245,9 +245,16 @@ async def book_appointment_idempotent(
     )
     existing = existing_res.scalar_one_or_none()
     if existing:
-        return await _finish_side_effects_for_existing(
-            db, existing, lead, service_obj, calendar, email_provider
-        )
+        if (
+            existing.status == AppointmentStatus.cancelled
+            and idempotency_key is None
+            and booking_attempt_id is None
+        ):
+            idem_key = f"{idem_key[:39]}-{uuid.uuid4().hex[:8]}"
+        else:
+            return await _finish_side_effects_for_existing(
+                db, existing, lead, service_obj, calendar, email_provider
+            )
 
     if start_utc <= datetime.now(UTC):
         raise ValueError("Appointment start time must be in the future")
@@ -343,6 +350,14 @@ async def _finish_side_effects_for_existing(
     email_provider: EmailProvider | None,
 ) -> BookingOutcome:
     settings = get_settings()
+    if appointment.status == AppointmentStatus.cancelled:
+        return BookingOutcome(
+            appointment=appointment,
+            already_existed=True,
+            calendar_ok=False,
+            email_ok=False,
+            user_message="This appointment was cancelled and cannot be revived.",
+        )
     if appointment.status == AppointmentStatus.confirmed and appointment.email_status == EmailStatus.sent:
         return BookingOutcome(
             appointment=appointment,

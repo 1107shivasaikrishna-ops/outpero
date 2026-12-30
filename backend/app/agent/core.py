@@ -261,6 +261,8 @@ class AgentEngine:
         language: str | None = None,
         provider: str = "chat",
         provider_call_uuid: str | None = None,
+        request_uuid: str | None = None,
+        existing_call_id: uuid.UUID | None = None,
         to_phone: str | None = None,
         direction: str = "inbound",
     ) -> tuple[AgentSession, str, Lead]:
@@ -286,17 +288,35 @@ class AgentEngine:
                 reason="New inbound/chat session started",
             )
 
-        call = Call(
-            lead_id=lead.id,
-            provider=provider,
-            provider_call_uuid=provider_call_uuid,
-            direction=direction,
-            from_phone=lead.phone_e164 if direction == "inbound" else (to_phone or settings.plivo_from_number or "+918000000000"),
-            to_phone=(to_phone or settings.plivo_from_number or "+918000000000") if direction == "inbound" else lead.phone_e164,
-            status=CallStatus.in_progress,
-            language_detected=language or lead.preferred_language,
-        )
-        db.add(call)
+        call: Call | None = None
+        if existing_call_id is not None:
+            call = (await db.execute(select(Call).where(Call.id == existing_call_id))).scalar_one_or_none()
+        if not call and provider_call_uuid:
+            call = (
+                await db.execute(select(Call).where(Call.provider_call_uuid == provider_call_uuid))
+            ).scalar_one_or_none()
+        if not call and request_uuid:
+            call = (
+                await db.execute(select(Call).where(Call.provider_call_uuid == request_uuid))
+            ).scalar_one_or_none()
+
+        if call:
+            if provider_call_uuid:
+                call.provider_call_uuid = provider_call_uuid
+            call.status = CallStatus.in_progress
+            call.language_detected = language or call.language_detected or lead.preferred_language
+        else:
+            call = Call(
+                lead_id=lead.id,
+                provider=provider,
+                provider_call_uuid=provider_call_uuid,
+                direction=direction,
+                from_phone=lead.phone_e164 if direction == "inbound" else (to_phone or settings.plivo_from_number or "+918000000000"),
+                to_phone=(to_phone or settings.plivo_from_number or "+918000000000") if direction == "inbound" else lead.phone_e164,
+                status=CallStatus.in_progress,
+                language_detected=language or lead.preferred_language,
+            )
+            db.add(call)
         await db.flush()
 
         # Record upfront disclosure consent marker when greeting announces AI & transcription

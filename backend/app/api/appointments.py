@@ -329,6 +329,11 @@ async def retry_appointment_sync(
     appt = res.scalar_one_or_none()
     if not appt:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Appointment not found")
+    if appt.status == AppointmentStatus.cancelled:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot retry sync on a cancelled appointment",
+        )
     lead_res = await db.execute(select(Lead).where(Lead.id == appt.lead_id))
     lead = lead_res.scalar_one()
     outcome = await book_appointment_idempotent(

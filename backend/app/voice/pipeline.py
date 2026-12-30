@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import uuid
 
 from fastapi import WebSocket
 
@@ -57,6 +58,8 @@ async def run_pipecat_plivo_call(
     websocket: WebSocket,
     stream_id: str,
     call_uuid: str,
+    request_uuid: str = "",
+    existing_call_id: str = "",
     from_phone: str,
     to_phone: str,
     direction: str = "inbound",
@@ -83,13 +86,22 @@ async def run_pipecat_plivo_call(
     customer_phone = from_phone if direction == "inbound" else to_phone
     business_phone = to_phone if direction == "inbound" else from_phone
 
-    # Start shared CRM + Agent session (creates/updates lead, call, disclosure greeting)
+    parsed_call_id: uuid.UUID | None = None
+    if existing_call_id:
+        try:
+            parsed_call_id = uuid.UUID(existing_call_id)
+        except ValueError:
+            parsed_call_id = None
+
+    # Start shared CRM + Agent session (creates/reuses lead, call, disclosure greeting)
     async with AsyncSessionLocal() as db:
         session, greeting, _lead = await agent_engine.start_session(
             db,
             phone=customer_phone,
             provider="plivo",
             provider_call_uuid=call_uuid,
+            request_uuid=request_uuid or None,
+            existing_call_id=parsed_call_id,
             to_phone=business_phone,
             direction=direction,
         )

@@ -134,10 +134,11 @@ async def initiate_outbound_call(
             detail="An active call is already in progress for this lead.",
         )
 
+    call_id = uuid.uuid4()
     from_e164 = settings.plivo_from_number or "+918000000000"
     base = settings.public_base_url.rstrip("/")
-    answer_url = f"{base}/webhooks/plivo/outbound-answer"
-    hangup_url = f"{base}/webhooks/plivo/hangup"
+    answer_url = f"{base}/webhooks/plivo/outbound-answer?call_id={call_id}"
+    hangup_url = f"{base}/webhooks/plivo/hangup?call_id={call_id}"
 
     telephony = get_telephony_provider(settings)
     try:
@@ -151,6 +152,7 @@ async def initiate_outbound_call(
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
     call = Call(
+        id=call_id,
         lead_id=lead.id,
         provider=out_res.provider,
         provider_call_uuid=out_res.provider_call_uuid,

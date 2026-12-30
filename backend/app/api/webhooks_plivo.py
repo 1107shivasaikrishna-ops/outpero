@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import UTC, datetime
 from urllib.parse import urlencode
 from xml.sax.saxutils import escape as xml_escape
@@ -75,11 +76,18 @@ async def _build_stream_answer(request: Request, *, direction: str) -> Response:
     _verify_http_webhook(request, form_dict)
 
     call_uuid = form_dict.get("CallUUID", "")
+    request_uuid = form_dict.get("RequestUUID", "")
+    call_id_param = request.query_params.get("call_id", "")
     from_phone = form_dict.get("From", "")
     to_phone = form_dict.get("To", settings.plivo_from_number)
 
     ws_base = settings.public_base_url.rstrip("/").replace("https://", "wss://").replace("http://", "ws://")
-    qs = urlencode({"call_uuid": call_uuid, "from": from_phone, "to": to_phone, "direction": direction})
+    qs_params = {"call_uuid": call_uuid, "from": from_phone, "to": to_phone, "direction": direction}
+    if request_uuid:
+        qs_params["request_uuid"] = request_uuid
+    if call_id_param:
+        qs_params["call_id"] = call_id_param
+    qs = urlencode(qs_params)
     ws_url = xml_escape(f"{ws_base}/webhooks/plivo/ws?{qs}")
     record_xml = ""
     if settings.record_call_audio:
@@ -123,13 +131,23 @@ async def plivo_hangup(request: Request, db: AsyncSession = Depends(get_db)) -> 
     _verify_http_webhook(request, form_dict)
 
     call_uuid = form_dict.get("CallUUID", "")
+    request_uuid = form_dict.get("RequestUUID", "")
+    call_id_param = request.query_params.get("call_id", "")
     call_status_raw = (form_dict.get("CallStatus") or "").lower()
     duration = int(form_dict.get("Duration") or form_dict.get("BillDuration") or 0)
     from_raw = form_dict.get("From", "")
     to_raw = form_dict.get("To", "")
 
-    res = await db.execute(select(Call).where(Call.provider_call_uuid == call_uuid))
-    call = res.scalar_one_or_none()
+    call = None
+    if call_uuid:
+        call = (await db.execute(select(Call).where(Call.provider_call_uuid == call_uuid))).scalar_one_or_none()
+    if not call and request_uuid:
+        call = (await db.execute(select(Call).where(Call.provider_call_uuid == request_uuid))).scalar_one_or_none()
+    if not call and call_id_param:
+        try:
+            call = (await db.execute(select(Call).where(Call.id == uuid.UUID(call_id_param)))).scalar_one_or_none()
+        except ValueError:
+            call = None
     if not call and call_uuid and from_raw:
         try:
             from_e164 = normalize_phone_e164(from_raw)
@@ -189,6 +207,8 @@ async def plivo_stream_ws(websocket: WebSocket) -> None:
 
     await websocket.accept()
     call_uuid = websocket.query_params.get("call_uuid", "")
+    request_uuid = websocket.query_params.get("request_uuid", "")
+    existing_call_id = websocket.query_params.get("call_id", "")
     from_phone = websocket.query_params.get("from", "")
     to_phone = websocket.query_params.get("to", settings.plivo_from_number)
     direction = websocket.query_params.get("direction", "inbound")
@@ -199,6 +219,8 @@ async def plivo_stream_ws(websocket: WebSocket) -> None:
             websocket=websocket,
             stream_id=stream_id,
             call_uuid=call_uuid,
+            request_uuid=request_uuid,
+            existing_call_id=existing_call_id,
             from_phone=from_phone,
             to_phone=to_phone,
             direction=direction,
