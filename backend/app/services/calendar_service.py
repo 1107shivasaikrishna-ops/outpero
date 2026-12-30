@@ -41,6 +41,17 @@ class CalendarProvider(Protocol):
         timezone_name: str,
     ) -> CalendarEventResult: ...
 
+    async def update_event(
+        self,
+        *,
+        event_id: str,
+        starts_at: datetime,
+        ends_at: datetime,
+        timezone_name: str,
+    ) -> CalendarEventResult: ...
+
+    async def delete_event(self, *, event_id: str) -> None: ...
+
 
 def deterministic_google_event_id(booking_id: str) -> str:
     """Google Calendar event IDs allow lowercase [a-v0-9], length 5..1024."""
@@ -57,6 +68,8 @@ class MockCalendarProvider:
         self.events: dict[str, tuple[datetime, datetime, CalendarEventResult]] = {}
         self.external_busy: list[tuple[datetime, datetime]] = []
         self.fail_next_create: str | None = None
+        self.fail_next_update: str | None = None
+        self.fail_next_delete: str | None = None
         self.fail_next_freebusy: str | None = None
         self.create_call_count: int = 0
 
@@ -112,6 +125,39 @@ class MockCalendarProvider:
         )
         self.events[event_id] = (starts_at, ends_at, result)
         return result
+
+    async def update_event(
+        self,
+        *,
+        event_id: str,
+        starts_at: datetime,
+        ends_at: datetime,
+        timezone_name: str,
+    ) -> CalendarEventResult:
+        if self.fail_next_update:
+            msg = self.fail_next_update
+            self.fail_next_update = None
+            raise CalendarError(msg)
+        existing = self.events.get(event_id)
+        result = (
+            existing[2]
+            if existing
+            else CalendarEventResult(
+                calendar_id=self.calendar_id,
+                event_id=event_id,
+                html_link=f"https://calendar.google.com/mock/{event_id}",
+                already_existed=True,
+            )
+        )
+        self.events[event_id] = (starts_at, ends_at, result)
+        return result
+
+    async def delete_event(self, *, event_id: str) -> None:
+        if self.fail_next_delete:
+            msg = self.fail_next_delete
+            self.fail_next_delete = None
+            raise CalendarError(msg)
+        self.events.pop(event_id, None)
 
 
 class GoogleCalendarProvider:
@@ -243,6 +289,66 @@ class GoogleCalendarProvider:
         except Exception as exc:
             logger.exception("Google Calendar insert failed")
             raise CalendarError(f"Calendar booking failed: {exc}") from exc
+
+    async def update_event(
+        self,
+        *,
+        event_id: str,
+        starts_at: datetime,
+        ends_at: datetime,
+        timezone_name: str,
+    ) -> CalendarEventResult:
+        import asyncio
+
+        def _patch() -> CalendarEventResult:
+            service = self._build_service()
+            body = {
+                "start": {"dateTime": starts_at.astimezone(UTC).isoformat(), "timeZone": timezone_name},
+                "end": {"dateTime": ends_at.astimezone(UTC).isoformat(), "timeZone": timezone_name},
+            }
+            updated = (
+                service.events()
+                .patch(calendarId=self.calendar_id, eventId=event_id, body=body, sendUpdates="none")
+                .execute()
+            )
+            return CalendarEventResult(
+                calendar_id=self.calendar_id,
+                event_id=updated["id"],
+                html_link=updated.get("htmlLink"),
+                already_existed=True,
+            )
+
+        try:
+            return await asyncio.to_thread(_patch)
+        except CalendarError:
+            raise
+        except Exception as exc:
+            logger.exception("Google Calendar update failed")
+            raise CalendarError(f"Calendar reschedule failed: {exc}") from exc
+
+    async def delete_event(self, *, event_id: str) -> None:
+        import asyncio
+
+        from googleapiclient.errors import HttpError
+
+        def _delete() -> None:
+            service = self._build_service()
+            try:
+                service.events().delete(
+                    calendarId=self.calendar_id, eventId=event_id, sendUpdates="none"
+                ).execute()
+            except HttpError as exc:
+                if getattr(exc, "resp", None) and exc.resp.status in (404, 410):
+                    return
+                raise
+
+        try:
+            await asyncio.to_thread(_delete)
+        except CalendarError:
+            raise
+        except Exception as exc:
+            logger.exception("Google Calendar delete failed")
+            raise CalendarError(f"Calendar cancellation failed: {exc}") from exc
 
 
 _mock_calendar_singleton = MockCalendarProvider()

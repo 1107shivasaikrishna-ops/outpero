@@ -23,7 +23,8 @@ from app.services.booking_service import (
     book_appointment_idempotent,
     find_available_slots,
 )
-from app.services.calendar_service import CalendarError
+from app.services.calendar_service import CalendarError, get_calendar_provider
+from app.services.crm_service import create_follow_up
 
 router = APIRouter(prefix="/api/appointments", tags=["appointments"])
 
@@ -220,9 +221,59 @@ async def reschedule_appointment(
             detail="That new time slot overlaps an existing booking.",
         )
 
+    settings = get_settings()
+    cal = get_calendar_provider(settings)
+    old_start = appt.starts_at.astimezone(UTC) if appt.starts_at.tzinfo else appt.starts_at.replace(tzinfo=UTC)
+    old_end = appt.ends_at.astimezone(UTC) if appt.ends_at.tzinfo else appt.ends_at.replace(tzinfo=UTC)
+
+    try:
+        ext_busy = await cal.get_busy_intervals(start_utc, end_utc)
+        for bs, be in ext_busy:
+            bs_u = bs.astimezone(UTC) if bs.tzinfo else bs.replace(tzinfo=UTC)
+            be_u = be.astimezone(UTC) if be.tzinfo else be.replace(tzinfo=UTC)
+            if bs_u == old_start and be_u == old_end:
+                continue
+            if bs_u < end_utc and be_u > start_utc:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="That new time slot is busy on the external calendar.",
+                )
+    except HTTPException:
+        raise
+    except CalendarError as exc:
+        await create_follow_up(
+            db,
+            reason="calendar_freebusy_failed",
+            lead_id=appt.lead_id,
+            appointment_id=appt.id,
+            notes=f"External calendar conflict check failed during reschedule: {exc}",
+        )
+
     appt.starts_at = start_utc
     appt.ends_at = end_utc
-    appt.calendar_error = None
+    if appt.google_event_id:
+        try:
+            await cal.update_event(
+                event_id=appt.google_event_id,
+                starts_at=start_utc,
+                ends_at=end_utc,
+                timezone_name=settings.business_timezone,
+            )
+            appt.status = AppointmentStatus.confirmed
+            appt.calendar_error = None
+        except CalendarError as exc:
+            appt.status = AppointmentStatus.calendar_failed
+            appt.calendar_error = str(exc)
+            await create_follow_up(
+                db,
+                reason="calendar_reschedule_failed",
+                lead_id=appt.lead_id,
+                appointment_id=appt.id,
+                notes=f"Reschedule calendar update failed: {exc}",
+            )
+    else:
+        appt.calendar_error = None
+
     await db.commit()
     await db.refresh(appt)
     return _to_out(appt)
@@ -242,7 +293,26 @@ async def cancel_appointment(
     appt = res.scalar_one_or_none()
     if not appt:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Appointment not found")
+    if appt.status == AppointmentStatus.cancelled and not appt.google_event_id:
+        return _to_out(appt)
+
     appt.status = AppointmentStatus.cancelled
+    if appt.google_event_id:
+        cal = get_calendar_provider(get_settings())
+        try:
+            await cal.delete_event(event_id=appt.google_event_id)
+            appt.google_event_id = None
+            appt.calendar_error = None
+        except CalendarError as exc:
+            appt.calendar_error = str(exc)
+            await create_follow_up(
+                db,
+                reason="calendar_cancel_failed",
+                lead_id=appt.lead_id,
+                appointment_id=appt.id,
+                notes=f"Calendar event deletion failed on cancel: {exc}",
+            )
+
     await db.commit()
     await db.refresh(appt)
     return _to_out(appt)
