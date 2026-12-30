@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app.db.models import (
     AppointmentStatus,
@@ -226,6 +226,14 @@ class CallDetailOut(CallOut):
 
 
 # ── Appointments ──────────────────────────────────────────────────────────────
+def _require_tz_aware(dt: datetime | None, field_name: str) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError(f"{field_name} must include a timezone offset")
+    return dt
+
+
 class AppointmentCreate(BaseModel):
     lead_id: uuid.UUID
     starts_at: datetime
@@ -236,6 +244,16 @@ class AppointmentCreate(BaseModel):
     call_id: uuid.UUID | None = None
     idempotency_key: str | None = None
     confirmed_by_caller: bool = False
+
+    @field_validator("starts_at")
+    @classmethod
+    def _starts_at_tz(cls, v: datetime) -> datetime:
+        return _require_tz_aware(v, "starts_at")  # type: ignore[return-value]
+
+    @field_validator("ends_at")
+    @classmethod
+    def _ends_at_tz(cls, v: datetime | None) -> datetime | None:
+        return _require_tz_aware(v, "ends_at")
 
 
 class AppointmentOut(BaseModel):
@@ -269,6 +287,16 @@ class AppointmentReschedule(BaseModel):
     starts_at: datetime
     ends_at: datetime | None = None
 
+    @field_validator("starts_at")
+    @classmethod
+    def _starts_at_tz(cls, v: datetime) -> datetime:
+        return _require_tz_aware(v, "starts_at")  # type: ignore[return-value]
+
+    @field_validator("ends_at")
+    @classmethod
+    def _ends_at_tz(cls, v: datetime | None) -> datetime | None:
+        return _require_tz_aware(v, "ends_at")
+
 
 class PublicBookingRequest(BaseModel):
     name: str = Field(min_length=1, max_length=200)
@@ -280,6 +308,11 @@ class PublicBookingRequest(BaseModel):
     preferred_language: Literal["en-IN", "te-IN", "hi-IN"] = "en-IN"
     consent_confirmed: bool = True
     booking_attempt_id: str | None = Field(default=None, max_length=128)
+
+    @field_validator("starts_at")
+    @classmethod
+    def _starts_at_tz(cls, v: datetime) -> datetime:
+        return _require_tz_aware(v, "starts_at")  # type: ignore[return-value]
 
 
 class PublicBookingResponse(BaseModel):

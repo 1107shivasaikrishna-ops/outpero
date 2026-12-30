@@ -19,9 +19,10 @@ from app.services.booking_service import (
     SlotConflictError,
     book_appointment_idempotent,
     find_available_slots,
+    validate_public_slot,
 )
 from app.services.calendar_service import CalendarError
-from app.services.crm_service import get_or_create_lead_by_phone
+from app.services.crm_service import create_follow_up, get_or_create_lead_by_phone
 
 router = APIRouter(prefix="/api/public", tags=["public-booking"])
 
@@ -44,8 +45,9 @@ async def public_availability(
     if service_id:
         res = await db.execute(select(Service).where(Service.id == service_id, Service.is_active.is_(True)))
         svc = res.scalar_one_or_none()
-        if svc:
-            duration = svc.duration_minutes
+        if not svc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service not found or inactive")
+        duration = svc.duration_minutes
     try:
         slots = await find_available_slots(
             db, preferred_date=preferred_date, duration_minutes=duration, limit=limit
@@ -65,7 +67,12 @@ async def public_book_appointment(
 ) -> PublicBookingResponse:
     """Website booking endpoint using the exact same central booking service & Postgres locks."""
     try:
-        lead, _ = await get_or_create_lead_by_phone(
+        await validate_public_slot(db, starts_at=payload.starts_at, service_id=payload.service_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    try:
+        lead, is_new = await get_or_create_lead_by_phone(
             db,
             payload.phone,
             source="website_booking",
@@ -74,8 +81,24 @@ async def public_book_appointment(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    lead.name = payload.name.strip()
-    lead.email = str(payload.email).strip().lower()
+    submitted_name = payload.name.strip()
+    submitted_email = str(payload.email).strip().lower()
+    if is_new or not lead.name:
+        lead.name = submitted_name
+    if is_new or not lead.email:
+        lead.email = submitted_email
+
+    if not is_new and (
+        (lead.name and lead.name.strip() != submitted_name)
+        or (lead.email and lead.email.strip().lower() != submitted_email)
+    ):
+        await create_follow_up(
+            db,
+            reason="public_booking_detail_mismatch",
+            lead_id=lead.id,
+            notes=f"Public booking submitted name='{submitted_name}', email='{submitted_email}' (existing lead kept unchanged).",
+        )
+
     if payload.consent_confirmed and not lead.consent_recorded:
         lead.consent_recorded = True
         lead.consent_at = datetime.now(UTC)
@@ -85,8 +108,8 @@ async def public_book_appointment(
             db,
             lead=lead,
             starts_at=payload.starts_at,
-            ends_at=payload.ends_at,
-            attendee_email=str(payload.email),
+            ends_at=None,
+            attendee_email=submitted_email,
             service_id=payload.service_id,
             booking_attempt_id=payload.booking_attempt_id,
             confirmed_by_caller=True,

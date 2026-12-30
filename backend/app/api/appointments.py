@@ -196,8 +196,12 @@ async def reschedule_appointment(
         if payload.ends_at
         else start_utc + (duration if duration > timedelta(0) else timedelta(minutes=30))
     )
+    if start_utc <= datetime.now(UTC):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Start time must be in the future")
     if end_utc <= start_utc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="End time must be after start time")
+    if (end_utc - start_utc) > timedelta(minutes=480):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Duration cannot exceed 480 minutes")
 
     conflict_res = await db.execute(
         select(Appointment).where(

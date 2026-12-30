@@ -64,7 +64,7 @@ def make_idempotency_key(
     booking_attempt_id: str | None = None,
 ) -> str:
     if booking_attempt_id and booking_attempt_id.strip():
-        return hashlib.sha256(f"attempt:{booking_attempt_id.strip()}".encode()).hexdigest()[:48]
+        return hashlib.sha256(f"attempt:{lead_id}:{booking_attempt_id.strip()}".encode()).hexdigest()[:48]
     base = (
         f"{lead_id}:{call_id or 'direct'}:{service_id or 'any'}:{resource_id}:"
         f"{starts_at.astimezone(UTC).isoformat()}:{attendee_email.lower().strip()}"
@@ -148,6 +148,43 @@ def _is_overlapping(
     return au < be and ae > bu
 
 
+async def validate_public_slot(
+    db: AsyncSession,
+    *,
+    starts_at: datetime,
+    service_id: uuid.UUID | None = None,
+) -> Service | None:
+    """Ensure starts_at is on the real open slot grid for an active service."""
+    settings = get_settings()
+    service_obj: Service | None = None
+    if service_id is not None:
+        svc_res = await db.execute(
+            select(Service).where(Service.id == service_id, Service.is_active.is_(True))
+        )
+        service_obj = svc_res.scalar_one_or_none()
+        if not service_obj:
+            raise ValueError("Unknown or inactive service.")
+
+    start_utc = starts_at.astimezone(UTC) if starts_at.tzinfo else starts_at.replace(tzinfo=UTC)
+    tz = get_business_tz(settings)
+    now_local = datetime.now(UTC).astimezone(tz)
+    start_local = start_utc.astimezone(tz)
+    max_day = now_local.date() + timedelta(days=settings.booking_window_days)
+    if start_local.date() < now_local.date() or start_local.date() > max_day:
+        raise ValueError("Requested date is outside the allowed booking window.")
+
+    duration_min = service_obj.duration_minutes if service_obj else settings.default_slot_minutes
+    candidates = generate_candidate_slots(
+        start_date=start_local.date(),
+        duration_minutes=duration_min,
+        days_ahead=0,
+        settings=settings,
+    )
+    if not any(s == start_utc for s, _ in candidates):
+        raise ValueError("Requested time is not an open bookable slot for this service.")
+    return service_obj
+
+
 async def book_appointment_idempotent(
     db: AsyncSession,
     *,
@@ -179,6 +216,8 @@ async def book_appointment_idempotent(
     if service_id:
         svc_res = await db.execute(select(Service).where(Service.id == service_id))
         service_obj = svc_res.scalar_one_or_none()
+        if not service_obj:
+            raise ValueError("Unknown service.")
     duration_min = service_obj.duration_minutes if service_obj else settings.default_slot_minutes
     end_utc = (
         (ends_at.astimezone(UTC) if ends_at.tzinfo else ends_at.replace(tzinfo=UTC))
@@ -187,6 +226,8 @@ async def book_appointment_idempotent(
     )
     if end_utc <= start_utc:
         raise ValueError("Appointment end time must be after start time")
+    if (end_utc - start_utc) > timedelta(minutes=480):
+        raise ValueError("Appointment duration cannot exceed 480 minutes")
 
     idem_key = (idempotency_key or make_idempotency_key(
         lead_id=lead.id,
@@ -207,6 +248,9 @@ async def book_appointment_idempotent(
         return await _finish_side_effects_for_existing(
             db, existing, lead, service_obj, calendar, email_provider
         )
+
+    if start_utc <= datetime.now(UTC):
+        raise ValueError("Appointment start time must be in the future")
 
     # 2. Check DB overlap inside current transaction (defense-in-depth + SQLite test parity)
     overlap_q = select(Appointment).where(
