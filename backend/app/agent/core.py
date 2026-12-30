@@ -44,11 +44,22 @@ logger = logging.getLogger(__name__)
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 HUMAN_RE = re.compile(
-    r"\b(human|agent|person|representative|manager|staff|operator|real person)\b"
-    r"|మనిషి|ఏజెంట్|వ్యక్తి|మాట్లాడాలి"
-    r"|इंसान|एजेंट|मैनेजर|बात करनी",
+    r"\b(?:talk|speak|connect|transfer|hand\s*over|handover|put\s+me\s+through|pass\s+me|get\s+me|want|need)\b"
+    r".*\b(?:human|real\s+person|live\s+agent|human\s+agent|representative|manager|staff|operator|someone|receptionist)\b"
+    r"|^\s*(?:human|real\s+person|live\s+agent|representative|operator|customer\s+care|transfer\s+me|handover)\s*(?:please|now)?[!.\s]*$"
+    r"|(?:మనిషి|ఏజెంట్|మేనేజర్|సిబ్బంది|రిప్రెజెంటేటివ్).*(?:మాట్లాడాలి|కలపండి|కావాలి|ఇవ్వండి)"
+    r"|కస్టమర్ కేర్"
+    r"|(?:इंसान|एजेंट|मैनेजर|स्टाफ|असली\s*व्यक्ति).*(?:बात\s*करनी|बात\s*करा|कनेक्ट|ट्रांसफर|मिला|चाहिए)"
+    r"|कस्टमर\s*केयर",
     re.IGNORECASE,
 )
+
+
+def is_human_handover_request(text: str) -> bool:
+    """Return True only when the caller is genuinely requesting a human/staff handover."""
+    if not text or not text.strip():
+        return False
+    return bool(HUMAN_RE.search(text))
 _WORD_CHARS = r"A-Za-z0-9_\u0900-\u0963\u0966-\u097F\u0C00-\u0C7F"
 _WB_L = rf"(?<![{_WORD_CHARS}])"
 _WB_R = rf"(?![{_WORD_CHARS}])"
@@ -379,7 +390,7 @@ class AgentEngine:
         reply: str = ""
 
         # 1. Always honor immediate human handover request
-        if HUMAN_RE.search(text):
+        if is_human_handover_request(text):
             reply = await self._trigger_handover(db, session, lead, call, reason="requested")
         elif session.state == "handed_over":
             reply = handover_text(session.language, reason="requested")
