@@ -440,8 +440,9 @@ class AgentEngine:
             db.add(call)
         await db.flush()
 
-        # Record upfront disclosure consent marker when greeting announces AI & transcription
-        if settings.disclosure_recording_enabled:
+        # Record upfront disclosure consent marker ONLY when disclosure is actually shown/spoken
+        disclosure_enabled = settings.disclosure_recording_enabled and provider != "chat"
+        if disclosure_enabled:
             lead.consent_recorded = True
             lead.consent_at = datetime.now(UTC)
 
@@ -467,7 +468,7 @@ class AgentEngine:
             settings.business_name,
             language=chosen_lang,
             stored_profile_name=stored_name,
-            disclosure_enabled=settings.disclosure_recording_enabled and provider != "chat",
+            disclosure_enabled=disclosure_enabled,
         )
         session.history.append({"role": "assistant", "content": greeting})
         await append_transcript_turn(db, call.id, "agent", greeting, language=chosen_lang, latency_ms=0)

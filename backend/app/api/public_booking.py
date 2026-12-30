@@ -66,6 +66,11 @@ async def public_book_appointment(
     db: AsyncSession = Depends(get_db),
 ) -> PublicBookingResponse:
     """Website booking endpoint using the exact same central booking service & Postgres locks."""
+    if not payload.consent_confirmed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Customer consent is required before booking an appointment.",
+        )
     try:
         await validate_public_slot(db, starts_at=payload.starts_at, service_id=payload.service_id)
     except ValueError as exc:

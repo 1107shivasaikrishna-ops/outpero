@@ -44,6 +44,7 @@ async def test_existing_customer_books_again_and_updates_details_without_duplica
                 "service_id": services[0]["id"],
                 "starts_at": slots[0]["starts_at"],
                 "ends_at": slots[0]["ends_at"],
+                "consent_confirmed": True,
             },
         )
     ).json()
@@ -59,16 +60,17 @@ async def test_existing_customer_books_again_and_updates_details_without_duplica
                 "service_id": services[0]["id"],
                 "starts_at": slots[1]["starts_at"],
                 "ends_at": slots[1]["ends_at"],
+                "consent_confirmed": True,
             },
         )
     ).json()
 
     assert b1["appointment_id"] != b2["appointment_id"]
 
-    # Still only ONE customer/lead record, with updated email and BOTH appointments attached
+    # Still only ONE customer/lead record, preserving original lead email (Task 2) and BOTH appointments attached
     leads = (await client.get("/api/leads", headers=h, params={"q": "9876580002"})).json()
     assert len(leads) == 1
-    assert leads[0]["email"] == "sita.new@example.com"
+    assert leads[0]["email"] == "sita.old@example.com"
 
     detail = (await client.get(f"/api/leads/{leads[0]['id']}", headers=h)).json()
     assert len(detail["appointments"]) == 2

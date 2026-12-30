@@ -16,6 +16,7 @@ export function PublicBookingPage() {
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
   const [language, setLanguage] = useState('en-IN');
+  const [consent, setConsent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [confirmation, setConfirmation] = useState<string | null>(null);
@@ -42,6 +43,10 @@ export function PublicBookingPage() {
       setError('Please select an available time slot.');
       return;
     }
+    if (!consent) {
+      setError('Please confirm consent before booking.');
+      return;
+    }
     setBusy(true);
     setError('');
     try {
@@ -53,11 +58,12 @@ export function PublicBookingPage() {
         starts_at: selectedSlot.starts_at,
         ends_at: selectedSlot.ends_at,
         preferred_language: language,
-        consent_confirmed: true,
+        consent_confirmed: consent,
         booking_attempt_id: attemptId,
       });
       setConfirmation(res.message);
       setSelectedSlot(null);
+      setConsent(false);
       setAttemptId(crypto.randomUUID()); // New UUID only after booking succeeds
       setSlots((prev) => prev.filter((s) => s.starts_at !== selectedSlot.starts_at));
     } catch (err) {
@@ -164,9 +170,21 @@ export function PublicBookingPage() {
             </div>
           </div>
 
+          <label className="flex items-start gap-2.5 text-xs text-slate-600 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={consent}
+              onChange={(e) => setConsent(e.target.checked)}
+              className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+            />
+            <span>
+              I consent to my contact details being used to schedule this appointment and receive booking confirmation.
+            </span>
+          </label>
+
           <button
             type="submit"
-            disabled={busy || !selectedSlot}
+            disabled={busy || !selectedSlot || !consent}
             className="w-full py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-medium text-sm"
           >
             {busy ? 'Booking...' : 'Confirm Appointment'}

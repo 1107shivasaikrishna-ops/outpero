@@ -21,6 +21,7 @@ async def test_double_click_and_repeated_public_booking_idempotent(client: Async
         "starts_at": slot["starts_at"],
         "ends_at": slot["ends_at"],
         "preferred_language": "en-IN",
+        "consent_confirmed": True,
     }
 
     r1 = await client.post("/api/public/book", json=payload)

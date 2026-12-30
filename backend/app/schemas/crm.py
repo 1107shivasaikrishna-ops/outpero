@@ -306,7 +306,7 @@ class PublicBookingRequest(BaseModel):
     starts_at: datetime
     ends_at: datetime | None = None
     preferred_language: Literal["en-IN", "te-IN", "hi-IN"] = "en-IN"
-    consent_confirmed: bool = True
+    consent_confirmed: bool = False
     booking_attempt_id: str | None = Field(default=None, max_length=128)
 
     @field_validator("starts_at")

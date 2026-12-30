@@ -245,6 +245,7 @@ async def test_public_booking_and_admin_calendar_reschedule(client: AsyncClient)
             "starts_at": chosen["starts_at"],
             "ends_at": chosen["ends_at"],
             "preferred_language": "en-IN",
+            "consent_confirmed": True,
         },
     )
     assert booked.status_code == 201, booked.text
@@ -260,6 +261,7 @@ async def test_public_booking_and_admin_calendar_reschedule(client: AsyncClient)
             "service_id": services[0]["id"],
             "starts_at": chosen["starts_at"],
             "ends_at": chosen["ends_at"],
+            "consent_confirmed": True,
         },
     )
     assert dup.status_code == 409

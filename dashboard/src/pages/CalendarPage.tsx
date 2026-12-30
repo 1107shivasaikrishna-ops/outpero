@@ -222,14 +222,17 @@ export function CalendarPage() {
   }
 
   async function handleCallCustomer(appt: Appointment) {
-    if (!window.confirm(`Initiate an authorized outbound AI call to ${appt.lead_name || appt.lead_phone}?`)) return;
+    const confirmed = window.confirm(
+      `Confirm that ${appt.lead_name || appt.lead_phone} has given explicit consent to receive an outbound AI call?`
+    );
+    if (!confirmed) return;
     setBusyAction(true);
     setError('');
     setNotice('');
     try {
       const call = await api.initiateOutboundCall({
         lead_id: appt.lead_id,
-        consent_confirmed: true,
+        consent_confirmed: confirmed,
         reason: `Follow-up for ${appt.service_name || 'appointment'}`,
       });
       setNotice(`Outbound call initiated (${call.provider}: ${call.status}).`);
