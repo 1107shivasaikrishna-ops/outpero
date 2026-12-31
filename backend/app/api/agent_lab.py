@@ -258,15 +258,23 @@ async def get_provider_status(_user: User = Depends(get_current_user)) -> list[P
         or (s.google_client_id and s.google_client_secret and s.google_refresh_token)
     )
     plivo_ok = bool(s.plivo_auth_id and s.plivo_auth_token and s.plivo_from_number)
+    superfone_ok = bool(s.superfone_api_key and s.superfone_from_number)
     resend_ok = bool(s.resend_api_key and s.email_from and "yourdomain" not in s.email_from.lower())
     llm_ok = bool(s.groq_api_key or s.llm_api_key or s.sarvam_api_key)
+
+    if s.telephony_provider == "mock":
+        tel_status, tel_detail = "Mock", "Local mock (no real calls)"
+    elif s.telephony_provider == "superfone":
+        tel_status, tel_detail = ("Configured" if superfone_ok else "Not Configured"), "Superfone SFVoPI"
+    else:
+        tel_status, tel_detail = ("Configured" if plivo_ok else "Not Configured"), "Plivo India"
 
     return [
         ProviderStatusItem(
             name="Telephony",
             provider=s.telephony_provider,
-            status="Mock" if s.telephony_provider == "mock" else ("Configured" if plivo_ok else "Not Configured"),
-            detail="Local mock (no real calls)" if s.telephony_provider == "mock" else "Plivo India",
+            status=tel_status,
+            detail=tel_detail,
         ),
         ProviderStatusItem(
             name="Voice STT / TTS",
