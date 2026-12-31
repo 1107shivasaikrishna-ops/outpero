@@ -124,13 +124,20 @@ class Settings(BaseSettings):
     email_reply_to: str = ""
     resend_api_key: str = ""
 
-    # Plivo Telephony
-    telephony_provider: Literal["plivo", "mock"] = "mock"
+    # Telephony (plivo | superfone | mock)
+    telephony_provider: Literal["plivo", "superfone", "mock"] = "mock"
     plivo_auth_id: str = ""
     plivo_auth_token: str = ""
     plivo_from_number: str = ""
     public_base_url: str = "http://localhost:8000"
     verify_plivo_webhooks: bool = True
+
+    # Superfone SFVoPI (docs.superfone.dev)
+    superfone_api_key: str = ""
+    superfone_from_number: str = ""
+    superfone_base_url: str = "https://prod-api.superfone.co.in/superfone"
+    superfone_webhook_secret: str = ""
+    verify_superfone_webhooks: bool = True
 
     @property
     def async_database_url(self) -> str:

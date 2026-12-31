@@ -106,6 +106,64 @@ class PlivoTelephonyProvider:
             raise TelephonyError(f"Plivo outbound call failed: {exc}") from exc
 
 
+class SuperfoneTelephonyProvider:
+    """Superfone Voice Platform API (SFVoPI) outbound call initiator."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+
+    async def initiate_outbound_call(
+        self,
+        *,
+        to_phone: str,
+        from_phone: str,
+        answer_url: str,
+        hangup_url: str,
+    ) -> OutboundCallResult:
+        if not self.settings.superfone_api_key:
+            raise TelephonyError("SUPERFONE_API_KEY is required for Superfone outbound calls.")
+        sender = from_phone or self.settings.superfone_from_number
+        if not sender:
+            raise TelephonyError("SUPERFONE_FROM_NUMBER is required as caller ID for Superfone outbound calls.")
+
+        import httpx
+
+        url = f"{self.settings.superfone_base_url.rstrip('/')}/sfvopi/calls"
+        payload = {
+            "from": sender,
+            "to": to_phone,
+            "answer_url": answer_url,
+            "answer_method": "POST",
+            "hangup_url": hangup_url,
+            "hangup_method": "POST",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(
+                    url,
+                    headers={
+                        "X-API-Key": self.settings.superfone_api_key,
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+            if resp.status_code >= 400:
+                raise TelephonyError(f"Superfone API error ({resp.status_code}): {resp.text}")
+            body = resp.json()
+            data = body.get("data") or {}
+            req_uuid = str(data.get("request_uuid") or uuid.uuid4().hex)
+            return OutboundCallResult(
+                provider="superfone",
+                provider_call_uuid=req_uuid,
+                status=str(data.get("status") or "queued"),
+            )
+        except TelephonyError:
+            raise
+        except Exception as exc:
+            logger.exception("Superfone outbound call initiation failed")
+            raise TelephonyError(f"Superfone outbound call failed: {exc}") from exc
+
+
 class DisabledProductionTelephonyProvider:
     """Fails clearly in production when TELEPHONY_PROVIDER is left as mock."""
 
@@ -119,7 +177,7 @@ class DisabledProductionTelephonyProvider:
     ) -> OutboundCallResult:
         raise TelephonyError(
             "Outbound calling is disabled in production because TELEPHONY_PROVIDER is set to 'mock'. "
-            "Configure TELEPHONY_PROVIDER=plivo and Plivo credentials to place real calls."
+            "Configure TELEPHONY_PROVIDER=plivo or TELEPHONY_PROVIDER=superfone to place real calls."
         )
 
 
@@ -131,6 +189,8 @@ def get_telephony_provider(settings: Settings | None = None) -> TelephonyProvide
     s = settings or get_settings()
     if s.telephony_provider == "plivo":
         return PlivoTelephonyProvider(s)
+    if s.telephony_provider == "superfone":
+        return SuperfoneTelephonyProvider(s)
     if s.environment == "production":
         return _disabled_prod_singleton
     return _mock_telephony_singleton

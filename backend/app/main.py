@@ -20,6 +20,7 @@ from app.api import (
     public_booking,
     services,
     webhooks_plivo,
+    webhooks_superfone,
 )
 from app.core.config import get_settings
 from app.core.logging import configure_logging
@@ -102,3 +103,4 @@ app.include_router(chat.router)
 app.include_router(agent_lab.router)
 app.include_router(public_booking.router)
 app.include_router(webhooks_plivo.router)
+app.include_router(webhooks_superfone.router)

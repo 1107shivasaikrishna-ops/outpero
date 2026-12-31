@@ -135,10 +135,17 @@ async def initiate_outbound_call(
         )
 
     call_id = uuid.uuid4()
-    from_e164 = settings.plivo_from_number or "+918000000000"
-    base = settings.public_base_url.rstrip("/")
-    answer_url = f"{base}/webhooks/plivo/outbound-answer?call_id={call_id}"
-    hangup_url = f"{base}/webhooks/plivo/hangup?call_id={call_id}"
+    if settings.telephony_provider == "superfone":
+        from_e164 = settings.superfone_from_number or settings.plivo_from_number or "+918000000000"
+        base = settings.public_base_url.rstrip("/")
+        token_qs = f"&token={settings.superfone_webhook_secret}" if settings.superfone_webhook_secret else ""
+        answer_url = f"{base}/webhooks/superfone/outbound-answer?call_id={call_id}{token_qs}"
+        hangup_url = f"{base}/webhooks/superfone/hangup?call_id={call_id}{token_qs}"
+    else:
+        from_e164 = settings.plivo_from_number or "+918000000000"
+        base = settings.public_base_url.rstrip("/")
+        answer_url = f"{base}/webhooks/plivo/outbound-answer?call_id={call_id}"
+        hangup_url = f"{base}/webhooks/plivo/hangup?call_id={call_id}"
 
     telephony = get_telephony_provider(settings)
     try:
