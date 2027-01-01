@@ -108,6 +108,8 @@ async def _build_stream_response(request: Request, *, default_direction: str) ->
     extra_headers: dict[str, str] = {}
     if settings.superfone_webhook_secret:
         extra_headers["X-Webhook-Secret"] = settings.superfone_webhook_secret
+        # Also include token in query string in case Superfone strips custom WS headers.
+        qs_params["token"] = settings.superfone_webhook_secret
 
     stream_cfg: dict[str, Any] = {
         "url": f"{ws_base}/webhooks/superfone/ws?{urlencode(qs_params)}",
@@ -198,8 +200,13 @@ async def superfone_stream_ws(websocket: WebSocket) -> None:
         expected = settings.superfone_webhook_secret
         auth = websocket.headers.get("authorization", "")
         bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-        provided = bearer or websocket.headers.get("x-webhook-secret", "").strip()
+        provided = (
+            bearer
+            or websocket.headers.get("x-webhook-secret", "").strip()
+            or websocket.query_params.get("token", "").strip()
+        )
         if not expected or not provided or not hmac.compare_digest(provided, expected):
+            logger.warning("Rejected Superfone WebSocket: missing/invalid webhook secret")
             await websocket.close(code=4003, reason="Invalid Superfone webhook secret")
             return
 
