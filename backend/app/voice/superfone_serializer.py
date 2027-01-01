@@ -35,6 +35,11 @@ def encode_play_audio(pcm_bytes: bytes, *, sample_rate: int = 8000) -> str:
     )
 
 
+def encode_clear_audio() -> str:
+    """Tell SFVoPI to immediately stop queued audio playback (for barge-in/interruption)."""
+    return json.dumps({"event": "clearAudio"})
+
+
 def encode_hangup() -> str:
     return json.dumps({"event": "hangup"})
 
@@ -99,6 +104,10 @@ async def run_pipecat_superfone_call(
         TextFrame,
         TranscriptionFrame,
     )
+    try:
+        from pipecat.frames.frames import InterruptionFrame  # type: ignore[import-not-found]
+    except ImportError:
+        InterruptionFrame = ()  # type: ignore[assignment,misc]
     from pipecat.pipeline.pipeline import Pipeline  # type: ignore[import-not-found]
     from pipecat.pipeline.runner import PipelineRunner  # type: ignore[import-not-found]
     from pipecat.pipeline.task import PipelineParams, PipelineTask  # type: ignore[import-not-found]
@@ -116,7 +125,9 @@ async def run_pipecat_superfone_call(
 
         async def serialize(self, frame) -> str | bytes | None:
             if isinstance(frame, OutputAudioRawFrame):
-                return encode_play_audio(frame.audio, sample_rate=frame.sample_rate or 8000)
+                return encode_play_audio(frame.audio, sample_rate=8000)
+            if InterruptionFrame and isinstance(frame, InterruptionFrame):
+                return encode_clear_audio()
             if isinstance(frame, EndFrame):
                 return encode_hangup()
             return None
@@ -188,6 +199,8 @@ async def run_pipecat_superfone_call(
         params=FastAPIWebsocketParams(
             audio_in_enabled=True,
             audio_out_enabled=True,
+            audio_in_sample_rate=8000,
+            audio_out_sample_rate=8000,
             add_wav_header=False,
             serializer=SuperfoneFrameSerializer(),
         ),
@@ -202,6 +215,7 @@ async def run_pipecat_superfone_call(
     )
     tts = SarvamTTSService(
         api_key=settings.sarvam_api_key or os.getenv("SARVAM_API_KEY", ""),
+        sample_rate=8000,
         settings=SarvamTTSService.Settings(
             model=settings.sarvam_tts_model,
             voice=_voice_for_language(session.language),
