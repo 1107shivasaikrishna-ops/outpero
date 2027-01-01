@@ -9,6 +9,7 @@ import base64
 import json
 import logging
 import os
+import time
 import uuid
 from typing import Any
 
@@ -146,6 +147,15 @@ async def run_pipecat_superfone_call(
                     return InputAudioRawFrame(audio=audio, sample_rate=sample_rate, num_channels=1)
             return None
 
+    try:
+        from pipecat.audio.vad.silero import SileroVADAnalyzer  # type: ignore[import-not-found]
+        from pipecat.audio.vad.vad_analyzer import VADParams  # type: ignore[import-not-found]
+        vad_analyzer = SileroVADAnalyzer(params=VADParams(stop_secs=0.5))
+    except Exception:
+        vad_analyzer = None
+        logger.warning("SileroVADAnalyzer unavailable; proceeding without local VAD")
+
+    t_start = time.monotonic()
     customer_phone = from_phone if direction == "inbound" else to_phone
     business_phone = to_phone if direction == "inbound" else from_phone
 
@@ -167,6 +177,11 @@ async def run_pipecat_superfone_call(
             to_phone=business_phone,
             direction=direction,
         )
+    logger.info(
+        "superfone_call_session_ready call_uuid=%s elapsed_ms=%.0f",
+        call_uuid,
+        (time.monotonic() - t_start) * 1000,
+    )
 
     class AgentEngineProcessor(FrameProcessor):
         """Adapts Pipecat TranscriptionFrames to our shared AgentEngine."""
@@ -178,10 +193,22 @@ async def run_pipecat_superfone_call(
         async def process_frame(self, frame, direction: FrameDirection):
             await super().process_frame(frame, direction)
             if isinstance(frame, TranscriptionFrame) and frame.text.strip():
+                t_turn = time.monotonic()
+                logger.info(
+                    "superfone_stt_final call_uuid=%s chars=%d",
+                    call_uuid,
+                    len(frame.text.strip()),
+                )
                 async with AsyncSessionLocal() as db:
                     result = await agent_engine.handle_message(
                         db, self._session_id, frame.text.strip()
                     )
+                logger.info(
+                    "superfone_turn_latency call_uuid=%s agent_ms=%.0f reply_chars=%d",
+                    call_uuid,
+                    (time.monotonic() - t_turn) * 1000,
+                    len(result.reply or ""),
+                )
                 await self.push_frame(TextFrame(result.reply))
                 if result.handover_triggered:
                     await websocket.send_text(
@@ -194,19 +221,19 @@ async def run_pipecat_superfone_call(
                 return
             await self.push_frame(frame, direction)
 
-    transport = FastAPIWebsocketTransport(
-        websocket=websocket,
-        params=FastAPIWebsocketParams(
-            audio_in_enabled=True,
-            audio_out_enabled=True,
-            audio_in_sample_rate=8000,
-            audio_out_sample_rate=8000,
-            add_wav_header=False,
-            serializer=SuperfoneFrameSerializer(),
-        ),
+    ws_params = FastAPIWebsocketParams(
+        audio_in_enabled=True,
+        audio_out_enabled=True,
+        audio_in_sample_rate=8000,
+        audio_out_sample_rate=8000,
+        add_wav_header=False,
+        serializer=SuperfoneFrameSerializer(),
+        **({"vad_analyzer": vad_analyzer} if vad_analyzer is not None else {}),
     )
+    transport = FastAPIWebsocketTransport(websocket=websocket, params=ws_params)
     stt = SarvamRealtimeSTTService(
         api_key=settings.sarvam_api_key or os.getenv("SARVAM_API_KEY", ""),
+        sample_rate=8000,
         settings=SarvamRealtimeSTTService.Settings(
             model=settings.sarvam_stt_model,
             language=None,
@@ -220,7 +247,7 @@ async def run_pipecat_superfone_call(
             model=settings.sarvam_tts_model,
             voice=_voice_for_language(session.language),
             language=session.language,
-            min_buffer_size=30,
+            min_buffer_size=15,
         ),
     )
     agent_proc = AgentEngineProcessor(session.session_id)
