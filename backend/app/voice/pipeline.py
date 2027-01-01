@@ -70,10 +70,12 @@ async def run_pipecat_plivo_call(
         raise RuntimeError("SARVAM_API_KEY is required for live voice calls.")
 
     # Imported lazily so Phase 1–3 backend runs cleanly without heavy audio deps.
+    from pipecat.audio.vad.silero import SileroVADAnalyzer  # type: ignore[import-not-found]
     from pipecat.frames.frames import EndFrame, TextFrame, TranscriptionFrame  # type: ignore[import-not-found]
     from pipecat.pipeline.pipeline import Pipeline  # type: ignore[import-not-found]
     from pipecat.pipeline.runner import PipelineRunner  # type: ignore[import-not-found]
     from pipecat.pipeline.task import PipelineParams, PipelineTask  # type: ignore[import-not-found]
+    from pipecat.processors.audio.vad_processor import VADProcessor  # type: ignore[import-not-found]
     from pipecat.processors.frame_processor import FrameDirection, FrameProcessor  # type: ignore[import-not-found]
     from pipecat.serializers.plivo import PlivoFrameSerializer  # type: ignore[import-not-found]
     from pipecat.services.sarvam.stt import SarvamRealtimeSTTService  # type: ignore[import-not-found]
@@ -82,6 +84,8 @@ async def run_pipecat_plivo_call(
         FastAPIWebsocketParams,
         FastAPIWebsocketTransport,
     )
+    from pipecat.turns.user_turn_processor import UserTurnProcessor  # type: ignore[import-not-found]
+    from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies  # type: ignore[import-not-found]
 
     customer_phone = from_phone if direction == "inbound" else to_phone
     business_phone = to_phone if direction == "inbound" else from_phone
@@ -113,14 +117,17 @@ async def run_pipecat_plivo_call(
             super().__init__()
             self._session_id = session_id
             self._plivo_call_uuid = plivo_call_uuid
+            self._turn_lock = asyncio.Lock()
+
+        async def _run_turn(self, text: str):
+            async with self._turn_lock:
+                async with AsyncSessionLocal() as db:
+                    return await agent_engine.handle_message(db, self._session_id, text)
 
         async def process_frame(self, frame, direction: FrameDirection):
             await super().process_frame(frame, direction)
             if isinstance(frame, TranscriptionFrame) and frame.text.strip():
-                async with AsyncSessionLocal() as db:
-                    result = await agent_engine.handle_message(
-                        db, self._session_id, frame.text.strip()
-                    )
+                result = await asyncio.shield(self._run_turn(frame.text.strip()))
                 await self.push_frame(TextFrame(result.reply))
                 if result.handover_triggered:
                     transferred = await transfer_plivo_call(
@@ -168,13 +175,14 @@ async def run_pipecat_plivo_call(
             min_buffer_size=30,  # Low first-audio latency (<250ms target)
         ),
     )
+    vad = VADProcessor(vad_analyzer=SileroVADAnalyzer())
+    turns = UserTurnProcessor(user_turn_strategies=ExternalUserTurnStrategies())
     agent_proc = AgentEngineProcessor(session.session_id, call_uuid)
 
-    pipeline = Pipeline([transport.input(), stt, agent_proc, tts, transport.output()])
+    pipeline = Pipeline([transport.input(), vad, stt, turns, agent_proc, tts, transport.output()])
     task = PipelineTask(
         pipeline,
         params=PipelineParams(
-            allow_interruptions=True,  # Caller barge-in enabled
             audio_in_sample_rate=8000,
             audio_out_sample_rate=8000,
         ),

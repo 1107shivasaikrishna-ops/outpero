@@ -5,6 +5,7 @@ Audio: 16-bit signed little-endian linear PCM (L16), 8000 Hz, mono, base64-encod
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -98,6 +99,7 @@ async def run_pipecat_superfone_call(
         raise RuntimeError("SARVAM_API_KEY is required for live voice calls.")
 
     # Imported lazily so Phase 1-3 backend and tests run cleanly without heavy audio deps.
+    from pipecat.audio.vad.silero import SileroVADAnalyzer  # type: ignore[import-not-found]
     from pipecat.frames.frames import (  # type: ignore[import-not-found]
         EndFrame,
         InputAudioRawFrame,
@@ -112,6 +114,7 @@ async def run_pipecat_superfone_call(
     from pipecat.pipeline.pipeline import Pipeline  # type: ignore[import-not-found]
     from pipecat.pipeline.runner import PipelineRunner  # type: ignore[import-not-found]
     from pipecat.pipeline.task import PipelineParams, PipelineTask  # type: ignore[import-not-found]
+    from pipecat.processors.audio.vad_processor import VADProcessor  # type: ignore[import-not-found]
     from pipecat.processors.frame_processor import FrameDirection, FrameProcessor  # type: ignore[import-not-found]
     from pipecat.serializers.base_serializer import FrameSerializer  # type: ignore[import-not-found]
     from pipecat.services.sarvam.stt import SarvamRealtimeSTTService  # type: ignore[import-not-found]
@@ -120,6 +123,8 @@ async def run_pipecat_superfone_call(
         FastAPIWebsocketParams,
         FastAPIWebsocketTransport,
     )
+    from pipecat.turns.user_turn_processor import UserTurnProcessor  # type: ignore[import-not-found]
+    from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies  # type: ignore[import-not-found]
 
     class SuperfoneFrameSerializer(FrameSerializer):
         """Translates SFVoPI L16 JSON WebSocket messages to/from Pipecat frames."""
@@ -181,25 +186,23 @@ async def run_pipecat_superfone_call(
         def __init__(self, session_id: str) -> None:
             super().__init__()
             self._session_id = session_id
+            self._turn_lock = asyncio.Lock()
+
+        async def _run_turn(self, text: str):
+            async with self._turn_lock:
+                async with AsyncSessionLocal() as db:
+                    return await agent_engine.handle_message(db, self._session_id, text)
 
         async def process_frame(self, frame, direction: FrameDirection):
             await super().process_frame(frame, direction)
             if isinstance(frame, TranscriptionFrame) and frame.text.strip():
-                # Immediately stop any queued Superfone playback so the AI yields to the caller.
-                try:
-                    await websocket.send_text(encode_clear_audio())
-                except Exception:
-                    pass
                 t_turn = time.monotonic()
                 logger.info(
                     "superfone_stt_final call_uuid=%s chars=%d",
                     call_uuid,
                     len(frame.text.strip()),
                 )
-                async with AsyncSessionLocal() as db:
-                    result = await agent_engine.handle_message(
-                        db, self._session_id, frame.text.strip()
-                    )
+                result = await asyncio.shield(self._run_turn(frame.text.strip()))
                 logger.info(
                     "superfone_turn_latency call_uuid=%s agent_ms=%.0f reply_chars=%d",
                     call_uuid,
@@ -231,7 +234,7 @@ async def run_pipecat_superfone_call(
         api_key=settings.sarvam_api_key or os.getenv("SARVAM_API_KEY", ""),
         settings=SarvamRealtimeSTTService.Settings(
             model=settings.sarvam_stt_model,
-            language=session.language,
+            language=None,
             stream_type="fast",
         ),
     )
@@ -244,13 +247,14 @@ async def run_pipecat_superfone_call(
             min_buffer_size=30,
         ),
     )
+    vad = VADProcessor(vad_analyzer=SileroVADAnalyzer())
+    turns = UserTurnProcessor(user_turn_strategies=ExternalUserTurnStrategies())
     agent_proc = AgentEngineProcessor(session.session_id)
 
-    pipeline = Pipeline([transport.input(), stt, agent_proc, tts, transport.output()])
+    pipeline = Pipeline([transport.input(), vad, stt, turns, agent_proc, tts, transport.output()])
     task = PipelineTask(
         pipeline,
         params=PipelineParams(
-            allow_interruptions=True,
             audio_in_sample_rate=8000,
             audio_out_sample_rate=8000,
         ),
