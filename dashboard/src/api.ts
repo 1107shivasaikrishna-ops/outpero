@@ -122,6 +122,11 @@ export const api = {
   calls: (missedOrFailed = false) =>
     request<Call[]>(`/api/calls?missed_or_failed=${missedOrFailed}`),
   callDetail: (id: string) => request<CallDetail>(`/api/calls/${id}`),
+  updateCallStatus: (id: string, status: Call['status']) =>
+    request<Call>(`/api/calls/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    }),
   initiateOutboundCall: (payload: {
     lead_id?: string;
     phone?: string;

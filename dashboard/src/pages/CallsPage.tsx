@@ -20,6 +20,10 @@ export function CallsPage() {
 
   useEffect(() => {
     void load(missedOnly);
+    const id = window.setInterval(() => {
+      void load(missedOnly);
+    }, 5000);
+    return () => window.clearInterval(id);
   }, [missedOnly]);
 
   async function openCall(id: string) {
@@ -28,6 +32,17 @@ export function CallsPage() {
       setSelected(await api.callDetail(id));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load call transcript');
+    }
+  }
+
+  async function setCallStatus(id: string, status: Call['status']) {
+    setError('');
+    try {
+      await api.updateCallStatus(id, status);
+      await load(missedOnly);
+      setSelected(await api.callDetail(id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update call status');
     }
   }
 
@@ -123,6 +138,24 @@ export function CallsPage() {
             <p className="text-sm text-slate-400">Select a call to inspect its transcript.</p>
           ) : (
             <div className="space-y-3">
+              {selected.status === 'in_progress' && (
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void setCallStatus(selected.id, 'completed')}
+                    className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium"
+                  >
+                    Mark Completed
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void setCallStatus(selected.id, 'failed')}
+                    className="px-2.5 py-1 rounded-md bg-red-600 hover:bg-red-700 text-white text-xs font-medium"
+                  >
+                    Mark Failed
+                  </button>
+                </div>
+              )}
               {selected.summary && (
                 <div className="p-3 rounded-lg bg-slate-50 text-xs text-slate-700 border">{selected.summary}</div>
               )}
