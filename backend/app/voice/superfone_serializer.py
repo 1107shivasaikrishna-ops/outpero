@@ -236,18 +236,17 @@ async def run_pipecat_superfone_call(
         sample_rate=8000,
         settings=SarvamRealtimeSTTService.Settings(
             model=settings.sarvam_stt_model,
-            language=None,
+            language=session.language,
             stream_type="fast",
         ),
     )
     tts = SarvamTTSService(
         api_key=settings.sarvam_api_key or os.getenv("SARVAM_API_KEY", ""),
-        sample_rate=8000,
         settings=SarvamTTSService.Settings(
             model=settings.sarvam_tts_model,
             voice=_voice_for_language(session.language),
             language=session.language,
-            min_buffer_size=15,
+            min_buffer_size=30,
         ),
     )
     agent_proc = AgentEngineProcessor(session.session_id)
