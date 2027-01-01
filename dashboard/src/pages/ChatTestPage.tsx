@@ -31,6 +31,10 @@ export function ChatTestPage() {
   const [listening, setListening] = useState(false);
   const [voiceNote, setVoiceNote] = useState('');
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [telephonyInfo, setTelephonyInfo] = useState<{ provider: string; status: string; detail: string } | null>(null);
+  const [outboundPhone, setOutboundPhone] = useState('');
+  const [callingOutbound, setCallingOutbound] = useState(false);
+  const [outboundNotice, setOutboundNotice] = useState('');
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const activeSessionRef = useRef<string | null>(null);
   const endedSessionsRef = useRef<Set<string>>(new Set());
@@ -56,6 +60,12 @@ export function ChatTestPage() {
   }, [sessionId]);
 
   useEffect(() => {
+    void api.providerStatus()
+      .then((list) => {
+        const tel = list.find((p) => p.name === 'Telephony');
+        if (tel) setTelephonyInfo(tel);
+      })
+      .catch(() => undefined);
     return () => {
       stopVoiceHardware();
       endSessionSafely(activeSessionRef.current);
@@ -72,6 +82,33 @@ export function ChatTestPage() {
     const match = voices.find((v) => v.lang.toLowerCase().startsWith(language.toLowerCase().split('-')[0]));
     if (match) utter.voice = match;
     window.speechSynthesis.speak(utter);
+  }
+
+  async function handleRealOutboundCall() {
+    const target = outboundPhone.trim();
+    if (!target) {
+      setOutboundNotice('Enter a phone number to call (e.g. +919876543210).');
+      return;
+    }
+    const confirmed = window.confirm(
+      `Confirm that ${target} has given explicit consent to receive an outbound AI call from your Superfone number?`
+    );
+    if (!confirmed) return;
+    setCallingOutbound(true);
+    setOutboundNotice('');
+    try {
+      const call = await api.initiateOutboundCall({
+        phone: target,
+        consent_confirmed: confirmed,
+        preferred_language: lang,
+        reason: 'Outbound call initiated from AI Agent Tester',
+      });
+      setOutboundNotice(`Calling ${target} via ${call.provider} (status: ${call.status}). Transcript will appear in Customers & Calls.`);
+    } catch (err) {
+      setOutboundNotice(err instanceof Error ? err.message : 'Outbound call failed');
+    } finally {
+      setCallingOutbound(false);
+    }
   }
 
   async function startSession() {
@@ -211,6 +248,49 @@ export function ChatTestPage() {
           {voiceEnabled ? 'AI Voice On' : 'AI Voice Muted'}
         </button>
       </div>
+
+      {telephonyInfo && (
+        <div className="bg-slate-50 rounded-xl border border-slate-200 px-4 py-3 text-xs text-slate-600 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="font-semibold text-slate-800">
+              Active Calling Line: {telephonyInfo.detail}
+            </div>
+            <span
+              className={`px-2 py-0.5 rounded-full font-medium ${
+                telephonyInfo.status === 'Configured'
+                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                  : 'bg-amber-50 text-amber-700 border border-amber-200'
+              }`}
+            >
+              {telephonyInfo.status}
+            </span>
+          </div>
+          <div>
+            <strong>Inbound:</strong> Dial your Superfone number to talk to the AI live.{' '}
+            <strong>Outbound:</strong> Enter a number below to place a real call from your Superfone line.
+          </div>
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <input
+              type="tel"
+              value={outboundPhone}
+              onChange={(e) => setOutboundPhone(e.target.value)}
+              placeholder="+919876543210"
+              className="px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 w-48"
+            />
+            <button
+              type="button"
+              disabled={callingOutbound}
+              onClick={() => void handleRealOutboundCall()}
+              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-medium text-xs"
+            >
+              {callingOutbound ? 'Calling...' : 'Call via Superfone'}
+            </button>
+          </div>
+          {outboundNotice && (
+            <div className="text-xs font-medium text-slate-700">{outboundNotice}</div>
+          )}
+        </div>
+      )}
 
       <div className="bg-white rounded-xl border border-slate-200 p-4 flex flex-wrap gap-3 items-end">
         <div>

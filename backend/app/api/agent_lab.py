@@ -265,7 +265,8 @@ async def get_provider_status(_user: User = Depends(get_current_user)) -> list[P
     if s.telephony_provider == "mock":
         tel_status, tel_detail = "Mock", "Local mock (no real calls)"
     elif s.telephony_provider == "superfone":
-        tel_status, tel_detail = ("Configured" if superfone_ok else "Not Configured"), "Superfone SFVoPI"
+        tel_status = "Configured" if superfone_ok else "Not Configured"
+        tel_detail = f"Superfone SFVoPI · {s.superfone_from_number}" if s.superfone_from_number else "Superfone SFVoPI"
     else:
         tel_status, tel_detail = ("Configured" if plivo_ok else "Not Configured"), "Plivo India"
 
