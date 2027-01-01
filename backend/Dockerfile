@@ -12,8 +12,8 @@ RUN groupadd --gid 1000 appuser && useradd --uid 1000 --gid appuser --shell /bin
 COPY requirements.txt requirements-voice.txt ./
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
-# Uncomment or pass INSTALL_VOICE=true at build time to install Pipecat + Sarvam voice stack
-ARG INSTALL_VOICE=false
+# Default to true so cloud deployments (e.g. Render) always include Pipecat + Sarvam voice stack
+ARG INSTALL_VOICE=true
 RUN if [ "$INSTALL_VOICE" = "true" ]; then pip install -r requirements-voice.txt; fi
 
 COPY alembic.ini ./
