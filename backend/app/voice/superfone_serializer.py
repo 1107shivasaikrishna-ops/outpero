@@ -147,14 +147,6 @@ async def run_pipecat_superfone_call(
                     return InputAudioRawFrame(audio=audio, sample_rate=sample_rate, num_channels=1)
             return None
 
-    try:
-        from pipecat.audio.vad.silero import SileroVADAnalyzer  # type: ignore[import-not-found]
-        from pipecat.audio.vad.vad_analyzer import VADParams  # type: ignore[import-not-found]
-        vad_analyzer = SileroVADAnalyzer(params=VADParams(stop_secs=0.5))
-    except Exception:
-        vad_analyzer = None
-        logger.warning("SileroVADAnalyzer unavailable; proceeding without local VAD")
-
     t_start = time.monotonic()
     customer_phone = from_phone if direction == "inbound" else to_phone
     business_phone = to_phone if direction == "inbound" else from_phone
@@ -228,12 +220,10 @@ async def run_pipecat_superfone_call(
         audio_out_sample_rate=8000,
         add_wav_header=False,
         serializer=SuperfoneFrameSerializer(),
-        **({"vad_analyzer": vad_analyzer} if vad_analyzer is not None else {}),
     )
     transport = FastAPIWebsocketTransport(websocket=websocket, params=ws_params)
     stt = SarvamRealtimeSTTService(
         api_key=settings.sarvam_api_key or os.getenv("SARVAM_API_KEY", ""),
-        sample_rate=8000,
         settings=SarvamRealtimeSTTService.Settings(
             model=settings.sarvam_stt_model,
             language=session.language,
