@@ -185,6 +185,11 @@ async def run_pipecat_superfone_call(
         async def process_frame(self, frame, direction: FrameDirection):
             await super().process_frame(frame, direction)
             if isinstance(frame, TranscriptionFrame) and frame.text.strip():
+                # Immediately stop any queued Superfone playback so the AI yields to the caller.
+                try:
+                    await websocket.send_text(encode_clear_audio())
+                except Exception:
+                    pass
                 t_turn = time.monotonic()
                 logger.info(
                     "superfone_stt_final call_uuid=%s chars=%d",
